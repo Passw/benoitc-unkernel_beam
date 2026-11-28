@@ -1,0 +1,105 @@
+# How it works
+
+This page is for you if you want to change the host or understand why it
+is built the way it is. You do not need it to use the API. It explains how
+an Erlang host runs a kernel that was written for a JavaScript host, then
+names the module that does each part and the test that checks it.
+
+## The kernel and its host
+
+`unkernel.wasm` is Linux 7.3 compiled to one WebAssembly module, with an
+emulator for aarch64 user programs inside it. It imports 56 functions: WASI
+for its console, clocks and initrd, and an `unkernel` interface for the
+context switch and the devices. Whoever provides those functions is the
+host. The SDK's host is JavaScript; this one is Erlang, on erlang_wasm.
+
+## A task is a process
+
+Under JavaScript, each kernel task runs on a stack of its own, and
+`wasm_switch_to` suspends one stack and resumes another, through JSPI.
+
+Here each task is an Erlang process calling into the same instance. A
+switch hands control from one process to the next, so exactly one of them
+runs wasm at a time. A new task starts by calling the `ret_from_fork` export
+in a new process.
+
+erlang_wasm keeps an instance's globals and tables with the call that runs
+them and writes them back at its end. So the task that parks commits them
+(`wasm_instance:commit_inflight/0`) and the one that resumes reads them
+back (`wasm_instance:refresh_inflight/0`). This is how erlang_wasm runs the
+Component Model's cooperative threads.
+
+## Idle, interrupts and input
+
+The kernel's idle loop calls `poll_oneoff` with a clock deadline. The host
+blocks the idle task in a `receive` until the deadline, or until something
+arrives: a key typed at the console, or a packet for the guest.
+
+Interrupts are bits in a word of guest memory, the IRQ word. When input or
+a packet arrives, the machine records the bit and wakes the idle task. The
+running task writes the bits into the IRQ word inside one of its host
+calls, so nothing writes guest memory while wasm runs.
+
+## vsock
+
+vsock is the device everything else uses. The guest's driver hands each
+packet it sends to the host's end, `uk_vsock`, which speaks the SDK's
+protocol: the host is CID 2, a connection is opened with a request and a
+response, and each side tells the other how much it may send (credit).
+Packets for the guest wait in a queue on the machine and raise the vsock
+bit of the IRQ word; the driver reads them one at a time.
+
+## Programs run through kwtty
+
+The base system's inittab starts `kwbox tty serve` on vsock port 1022.
+`uk_tty` is its client, as the SDK has one. One OPEN frame names the
+program, its arguments, environment and user, and asks for a pty or pipes.
+Then frames carry the bytes each way, window sizes, signals and, at the
+end, how the program exited. `connect/2` uses the same server: an OPEN
+frame with a TCP port makes kwtty connect to that port in the guest, and
+the vsock connection then carries the TCP stream.
+
+## Files are served over 9p
+
+`uk_9p` serves 9P2000.L on vsock port 564. `mount/3` adds an export and
+runs `kwbox 9p NAME PATH` in the guest, through kwtty. kwbox connects to
+port 564 and gives the connection to the kernel's 9p file system, which
+then sends a request here for every file operation under `PATH`.
+
+Each request walks its path from the shared directory one name at a time
+and checks that no directory on the way is a symbolic link. That keeps the
+guest inside the shared directory, even if it swaps a directory it already
+walked for a link to `/`.
+
+## The initrd and command line
+
+They come from the module's `unkernel.initrd` and `unkernel.cmdline` custom
+sections, as the SDK reads them.
+
+## Modules
+
+| module | what it does | tested by |
+| --- | --- | --- |
+| `unkernel_beam` | the API: boot, console, programs, vsock, mounts | `uk_boot_SUITE` |
+| `uk_vm` | the machine: the instance, input, files, the vsock queue, parked tasks | `uk_boot_SUITE` |
+| `uk_host` | the kernel's imports | `uk_boot_SUITE` |
+| `uk_console` | the console: stdio, a TCP port, a log, or none; its subscribers | `uk_boot_SUITE` |
+| `uk_vsock` | the host's end of vsock: connections and listeners | `uk_vsock_SUITE` |
+| `uk_tty` | the kwtty client: sessions, `exec`, `connect` | `uk_vsock_SUITE` |
+| `uk_9p` | the 9p server for shared directories | `uk_9p_SUITE` |
+
+`uk_vsock_SUITE` and `uk_9p_SUITE` play the guest's side of the protocol in
+the test, so they run in seconds and need no kernel. `uk_boot_SUITE` boots
+the kernel and takes minutes; it runs when `UNKERNEL_BOOT=1` is set.
+
+## If you want to change something
+
+- **A device the kernel asks for**: its import is in `uk_host`; what the
+  absent devices answer is `absent/1` there. The SDK's own host
+  (`dist/_chunks/core.mjs` in the npm package) is the reference for what
+  each one expects.
+- **The vsock protocol**: `uk_vsock`, then run `uk_vsock_SUITE`.
+- **How programs start**: the OPEN frame is built by `open_payload` in `uk_tty`.
+- **What the guest may do in a shared directory**: `uk_9p`, the `op/3`
+  clauses for each request and `host/2` for the path check; then run
+  `uk_9p_SUITE`.
