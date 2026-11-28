@@ -300,8 +300,17 @@ terminate(_Why, #st{task_pids = Ps, console = Console, vsock = Vsock, ninep = P9
 %% task's heap without its sharing (about 420 MiB a task), and every full
 %% collection of the task copied it again: three quarters of the boot was
 %% spent collecting.
+%%
+%% The interpreter allocates about 1.2 GB a second, and a task keeps the
+%% function bodies it lowered in its dictionary, on its heap, so a small
+%% heap is collected hundreds of times a second and its full collections
+%% copy those bodies. A 32 MiB floor took the boot to the prompt from 96 s
+%% to 35-40 s for about 1 GB more; 128 MiB gave 30 s for 4.5 GB more.
+-define(TASK_HEAP_WORDS, (4 * 1024 * 1024)).
+
 spawn_task(#st{task_pids = Ps} = St, Entry, Args) ->
-    Pid = spawn_link(fun() -> run_task(Entry, Args) end),
+    Pid = spawn_opt(fun() -> run_task(Entry, Args) end,
+                    [link, {min_heap_size, ?TASK_HEAP_WORDS}]),
     {Pid, St#st{task_pids = Ps#{Pid => {Entry, Args}}}}.
 
 run_task(Entry, Args) ->

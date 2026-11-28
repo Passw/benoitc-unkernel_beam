@@ -26,7 +26,9 @@ in a new process.
 A task takes the instance from `persistent_term`, never from a closure or a
 message. An instance holds every lowered function body of the kernel, and
 copying it into each task's heap (about 420 MiB a task) made the
-collections three quarters of the boot.
+collections three quarters of the boot. A task also starts with a 32 MiB
+heap: the interpreter allocates about 1.2 GB a second, and a smaller heap
+is collected so often that the boot takes two and a half times as long.
 
 erlang_wasm keeps an instance's globals and tables with the call that runs
 them and writes them back at its end. So the task that parks commits them

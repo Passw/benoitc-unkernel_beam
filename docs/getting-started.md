@@ -39,8 +39,7 @@ Linux unkernel 7.3.4+ #61333373f687 Tue Nov 24 17:43:08 UTC 2026 aarch64 Linux
 ok
 ```
 
-The first program waits for the base system to boot, about a minute and a
-half;
+The first program waits for the base system to boot, about 40 seconds;
 the shell says the command is taking a long time, which is expected. After
 that, each program takes a few seconds.
 

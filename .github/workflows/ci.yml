@@ -37,7 +37,7 @@ jobs:
       - run: rebar3 ex_doc
 
   # The real thing: boot the kernel and drive it through the API. About
-  # a minute and a half to boot on an M4 Pro, more on a hosted runner.
+  # 40 seconds to boot on an M4 Pro, more on a hosted runner.
   boot:
     name: Boot the kernel
     needs: test

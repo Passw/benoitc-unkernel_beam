@@ -81,19 +81,20 @@ erlang_wasm 0.13.0, on the interpreter:
 
 | step | time |
 | --- | ---: |
-| the kernel reaches `/init` | about 5 s |
-| the shell prompt, from launch | about 90 s |
-| the first `exec/3` answers, from launch | 95 s |
-| each `exec/3` after that | 1.5 to 2 s |
-| a guest program connects to `vsock_listen/2` and sends a line | 3 s |
-| `connect/2` to a guest `nc -l`, one line each way | 5 s |
-| `mount/3`, until the guest has mounted the directory | 1 s |
+| the kernel reaches `/init` | about 4 s |
+| the shell prompt, from launch | 35 to 40 s |
+| the first `exec/3` answers, from launch | 37 s |
+| each `exec/3` after that | under 1 s |
+| a guest program connects to `vsock_listen/2` and sends a line | about 1 s |
+| `connect/2` to a guest `nc -l`, one line each way | about 4 s |
+| `mount/3`, until the guest has mounted the directory | under 1 s |
 
 The kernel runs as WebAssembly on an interpreter written in Erlang, and every
 user program is aarch64 code that the kernel's own emulator runs on top of
 that. A profile of the boot from `/init` to the prompt puts 93% of the
 guest's time in that emulator's run loop (`kw_run`), and under 2% in the
-kernel's own code.
+kernel's own code. On the Erlang side most of the rest is garbage
+collection: the interpreter allocates about 1.2 GB a second.
 
 ## What the machine has
 
