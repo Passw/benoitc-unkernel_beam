@@ -76,8 +76,15 @@ The guides go through each one:
 
 ## What to expect
 
-It is slow, and it is Linux. Measured on an Apple M4 Pro with OTP 29.1.3 and
-erlang_wasm 0.13.0, on the interpreter:
+It is slow, and it is Linux. A boot is the time from `boot/1` (or `make run`)
+to the base system's shell prompt. It has two parts: the kernel starts in a
+few seconds, then the base system's init scripts run, and every program they
+start is aarch64 code that the kernel emulates. Programs you run with
+`exec/3` wait for the boot, because the guest's terminal server starts once
+the init scripts are done.
+
+Measured on an Apple M4 Pro with OTP 29.1.3 and erlang_wasm 0.13.0, on the
+interpreter, with the node using about 1.8 GB:
 
 | step | time |
 | --- | ---: |
@@ -88,6 +95,10 @@ erlang_wasm 0.13.0, on the interpreter:
 | a guest program connects to `vsock_listen/2` and sends a line | about 1 s |
 | `connect/2` to a guest `nc -l`, one line each way | about 4 s |
 | `mount/3`, until the guest has mounted the directory | under 1 s |
+
+Expect a slower machine to take longer: on a GitHub-hosted runner
+(`ubuntu-latest`) the boot suite, which boots once and runs nine checks,
+takes 2 min 56 s, against 56 s on the M4 Pro.
 
 The kernel runs as WebAssembly on an interpreter written in Erlang, and every
 user program is aarch64 code that the kernel's own emulator runs on top of
@@ -122,5 +133,12 @@ both.
 
 ## License
 
-The host is Apache-2.0. `unkernel.wasm` is GPL-2.0 and is not in this
-repository; `make fetch` downloads it from the unkernel npm package.
+2026 (c) Benoît Chesneau. The host is Apache-2.0; see
+[LICENSE](https://github.com/benoitc/unkernel_beam/blob/main/LICENSE) and
+[NOTICE](https://github.com/benoitc/unkernel_beam/blob/main/NOTICE).
+
+`unkernel.wasm` is not in this repository: `make fetch` downloads it from the
+unkernel npm package. It is unkernel's build, 2026 (c) Pooya Parsa, and
+carries Linux and BusyBox (GPL-2.0) and unkernel's own code
+(GPL-2.0-or-later). The host speaks the same protocols as unkernel's
+JavaScript SDK, which is MIT; no SDK code is copied here.

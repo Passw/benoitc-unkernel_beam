@@ -35,8 +35,11 @@ init_per_suite(Config) ->
             unlink(Vm),
             ct:pal("console: ~s", [Log]),
             %% The first program waits for the base system to boot.
-            {ok, #{exit_code := 0}} =
-                unkernel_beam:exec(Vm, "true", [], #{timeout => timer:minutes(20)}),
+            Wait = #{timeout => timer:minutes(20)},
+            {Us, {ok, #{exit_code := 0}}} =
+                timer:tc(fun() -> unkernel_beam:exec(Vm, "true", [], Wait) end),
+            ct:pal("booted: the first program answered ~.1f s after boot/1",
+                   [Us / 1.0e6]),
             [{vm, Vm} | Config];
         {"1", false} ->
             {fail, "UNKERNEL_BOOT=1 but no priv/unkernel.wasm: run make fetch"};

@@ -1,0 +1,24 @@
+unkernel_beam
+-------------
+
+2026 (c) Benoît Chesneau <bchesneau@gmail.com>
+
+unkernel_beam is released under the Apache 2 license. See the LICENSE file
+for the complete license.
+
+
+Third parties
+-------------
+
+unkernel, https://github.com/pithings/unkernel
+2026 (c) Pooya Parsa
+
+  unkernel.wasm, the kernel this project boots, is not part of this
+  repository: `make fetch` downloads it from the unkernel npm package. It
+  carries Linux and BusyBox (GPL-2.0) and unkernel's own code
+  (GPL-2.0-or-later); the package's THIRD-PARTY.md lists what else it
+  holds.
+
+  The host speaks the same vsock, kwtty and 9p protocols as unkernel's
+  JavaScript SDK (MIT). It is written in Erlang from the SDK's description
+  and behaviour; no SDK code is copied here.
