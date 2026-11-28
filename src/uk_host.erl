@@ -2,14 +2,16 @@
 -moduledoc """
 The kernel's imports: the WASI calls it makes and the `unkernel` host
 interface, as the JavaScript SDK implements them, for a machine with a
-console and no other device.
+console and a vsock device.
 
 Every function here runs in the task process that is executing wasm, inside
 the host call. It reaches guest memory through the call's context and the
 machine's shared state through `uk_vm`.
 
-Devices other than the console answer as the SDK does when they are absent:
-`-19` (`ENODEV`) from their init calls, nothing queued afterwards. The result
+The vsock device moves whole packets: the guest's sends go to the host's
+end (`uk_vsock`), and the packets that end queues on `uk_vm` are read back
+here, one per `recv`. Other devices answer as the SDK does when they are
+absent: `-19` (`ENODEV`) from their init calls, nothing queued afterwards. The result
 arity of each stub is read from the module's own import types, so a stub can
 not answer the wrong number of values.
 """.
@@ -48,6 +50,33 @@ host(<<"unkernel">>, <<"wasm_driver_console_size">>, _, _) ->
     fun(_Ctx, []) ->
         #{cols := C, rows := R} = uk_vm:info(),
         {ok, [(min(R, 65535) bsl 16) bor min(C, 65535)]}
+    end;
+host(<<"unkernel">>, <<"wasm_driver_vsock_init">>, _, _) ->
+    fun(_Ctx, [Cid, RxMax]) -> {ok, [uk_vm:vsock_init(u32(Cid), u32(RxMax))]} end;
+host(<<"unkernel">>, <<"wasm_driver_vsock_send">>, _, _) ->
+    fun(Ctx, [HdrP, DataP, Len]) ->
+        {ok, Hdr} = wasm:read_memory(Ctx, HdrP, 44),
+        Data = case u32(Len) of
+                   0 -> <<>>;
+                   N -> {ok, D} = wasm:read_memory(Ctx, DataP, N), D
+               end,
+        uk_vsock:from_guest(maps:get(vsock, context()), <<Hdr/binary, Data/binary>>),
+        {ok, [0]}
+    end;
+host(<<"unkernel">>, <<"wasm_driver_vsock_rx_len">>, _, _) ->
+    fun(_Ctx, []) -> {ok, [uk_vm:vsock_rx_len()]} end;
+host(<<"unkernel">>, <<"wasm_driver_vsock_recv">>, _, _) ->
+    %% The whole packet's length, also when only `Max' bytes of it fit.
+    fun(Ctx, [BufP, Max]) ->
+        case uk_vm:vsock_recv() of
+            none ->
+                {ok, [0]};
+            Pkt ->
+                N = min(u32(Max), byte_size(Pkt)),
+                _ = BufP =/= 0 andalso N > 0 andalso
+                    wasm:write_memory(Ctx, BufP, binary:part(Pkt, 0, N)),
+                {ok, [byte_size(Pkt)]}
+        end
     end;
 host(<<"unkernel">>, Name, Results, _) ->
     Value = absent(Name),
@@ -305,6 +334,8 @@ scatter(Ctx, [{P, L} | Iovs], Data) ->
     scatter(Ctx, Iovs, Rest).
 
 put32(Ctx, P, V) -> ok = wasm:write_memory(Ctx, P, <<V:32/little>>).
+
+u32(V) -> V band 16#FFFFFFFF.
 put64(Ctx, P, V) -> ok = wasm:write_memory(Ctx, P, <<V:64/little>>).
 
 console() -> maps:get(console, context()).

@@ -15,45 +15,61 @@ which is how erlang_wasm runs cooperative component threads.
 This process builds the instance and owns it, so a task process may stop
 without taking the machine down. It never calls into wasm itself: it holds
 what more than one task process needs, the console input, the files the WASI
-host offers, which process each parked task is waiting in, and the idle task
-to wake when input arrives.
+host offers, the packets queued for the guest's vsock device, which process
+each parked task is waiting in, and the idle task to wake when input or a
+packet arrives. It starts the console (`uk_console`) and the host's end of
+vsock (`uk_vsock`), and they stop with it.
+
+One machine runs per node: the process is registered as `uk_vm`.
 """.
 -behaviour(gen_server).
 
--export([start_link/1, stop/0]).
--export([input/1, console_size/2]).
+-export([start_link/1, stop/1]).
+-export([input/1, input/2, console_size/3, console/1, vsock/1]).
 -export([switch/5, idle/1, unidle/1, read_stdin/1, stdin_queued/0,
          take_irqs/0, open/1, read_file/2, close/1, file_size/1,
          halt/1, stderr/1, info/0]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+-export([vsock_init/2, vsock_rx_len/0, vsock_recv/0, vsock_deliver/2]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -include_lib("wasm/include/wasm.hrl").
 
 %% Bits of the kernel's IRQ word, as the JavaScript host sets them.
 -define(IRQ_CONSOLE, 2).
+-define(IRQ_VSOCK, (1 bsl 6)).
+-define(ENODEV, -19).
 
 -record(st, {inst, irq_addr, input = <<>>, waiter, files = #{}, next_fd = 4,
              initrd = <<>>, tasks = #{}, task_pids = #{}, cols = 80, rows = 24,
-             console, owner, stderr = <<>>, t0, shared}).
+             console, owner, stderr = <<>>, t0, shared,
+             vsock, vsock_rx = queue:new()}).
 
 %%% ------------------------------------------------------------------ api ---
 
 -doc """
-Boot a machine. `Opts`: `console`, the pid that writes the guest's output;
-`owner`, told `{unkernel_exit, Code, Reason}` when the kernel stops;
-`memory_mib`, guest memory, 128 unless set; `cmdline`, extra kernel
-arguments after the bundled ones; `compile`, `true` to let erlang_wasm's
-compiled tier translate the hottest functions to BEAM code.
+Boot a machine. `Opts`: `console`, `uk_console`'s mode (`none` unless set);
+`output`, a pid subscribed to the console from the start; `owner`, told
+`{unkernel_exit, Vm, Code, Reason}` when the kernel stops; `memory_mib`,
+guest memory, 128 unless set; `cmdline`, extra kernel arguments after the
+bundled ones; `vsock`, `false` to leave the device out; `compile`, `true` to
+let erlang_wasm's compiled tier translate the hottest functions to BEAM code.
 """.
 start_link(Opts) ->
-    gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, []).
+    gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, [{timeout, infinity}]).
 
-stop() -> gen_server:stop(?MODULE).
+stop(Vm) -> gen_server:stop(Vm).
 
 -doc "Bytes typed at the console.".
-input(Bytes) -> gen_server:cast(?MODULE, {input, Bytes}).
+input(Bytes) -> input(?MODULE, Bytes).
+input(Vm, Bytes) -> gen_server:cast(Vm, {input, Bytes}).
 
-console_size(Cols, Rows) -> gen_server:cast(?MODULE, {size, Cols, Rows}).
+console_size(Vm, Cols, Rows) -> gen_server:cast(Vm, {size, Cols, Rows}).
+
+-doc "The console process, to subscribe to.".
+console(Vm) -> gen_server:call(Vm, console).
+
+-doc "The host's end of vsock, or `undefined` when the device is left out.".
+vsock(Vm) -> gen_server:call(Vm, vsock).
 
 %% The calls below are made from task processes, inside host functions.
 
@@ -70,6 +86,15 @@ file_size(Fd) -> gen_server:call(?MODULE, {file_size, Fd}, infinity).
 halt(Code) -> gen_server:cast(?MODULE, {halt, Code}).
 stderr(Bytes) -> gen_server:cast(?MODULE, {stderr, Bytes}).
 info() -> gen_server:call(?MODULE, info).
+
+%% The vsock device: the guest's driver comes up, and reads the packets the
+%% host's end queued for it, one at a time.
+vsock_init(Cid, RxMax) -> gen_server:call(?MODULE, {vsock_init, Cid, RxMax}, infinity).
+vsock_rx_len() -> gen_server:call(?MODULE, vsock_rx_len, infinity).
+vsock_recv() -> gen_server:call(?MODULE, vsock_recv, infinity).
+
+-doc "Queue a packet for the guest and raise the vsock interrupt.".
+vsock_deliver(Vm, Packet) -> gen_server:cast(Vm, {vsock_deliver, Packet}).
 
 %% Read without a message: the shared counters, which a task asks on every
 %% clock read.
@@ -102,7 +127,18 @@ init(Opts) ->
     {ok, Inst} = wasm:instantiate(Mod, Imports#{{<<"env">>, <<"memory">>} => Mem},
                                   maps:merge(limits(), Tier)),
     IrqAddr = global(Inst, <<"wasm_host_irqs">>),
-    Console = maps:get(console, Opts),
+    Owner = maps:get(owner, Opts),
+    {ok, Console} = uk_console:start_link(maps:get(console, Opts, none),
+                                          #{owner => Owner, vm => self(),
+                                            output => maps:get(output, Opts, undefined)}),
+    Vm = self(),
+    Vsock = case maps:get(vsock, Opts, true) of
+                true ->
+                    {ok, V} = uk_vsock:start_link(fun(P) -> vsock_deliver(Vm, P) end),
+                    V;
+                false ->
+                    undefined
+            end,
     uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd))),
     %% The terminal this node runs in, when it is one; 80 by 24 otherwise.
     {Cols, Rows} = case {io:columns(), io:rows()} of
@@ -110,10 +146,11 @@ init(Opts) ->
                        _ -> {80, 24}
                    end,
     St = #st{inst = Inst, irq_addr = IrqAddr, initrd = Initrd,
-             console = Console, owner = maps:get(owner, Opts), t0 = T0,
-             shared = Shared, cols = Cols, rows = Rows},
+             console = Console, owner = Owner, t0 = T0,
+             shared = Shared, cols = Cols, rows = Rows, vsock = Vsock},
     persistent_term:put({?MODULE, context}, #{inst => Inst, irq_addr => IrqAddr,
-                                               console => Console, t0 => T0}),
+                                               console => Console, t0 => T0,
+                                               vsock => Vsock}),
     _ = spawn_task(St, <<"_start">>, []),
     {ok, St}.
 
@@ -136,11 +173,13 @@ handle_call({switch, Prev, Next, IsNew, PrevDead, Self}, _From, St0) ->
         true -> exit(Self, kill), {reply, ok, St2};
         false -> {reply, ok, St2}
     end;
-handle_call({idle, Self}, _From, #st{input = In} = St) when byte_size(In) > 0 ->
-    _ = Self,
-    {reply, ready, St#st{waiter = undefined}};
-handle_call({idle, Self}, _From, St) ->
-    {reply, wait, St#st{waiter = Self}};
+handle_call({idle, Self}, _From, #st{input = In, shared = Sh} = St) ->
+    %% Input, or an interrupt raised since the idle task last took them:
+    %% nothing to wait for.
+    case byte_size(In) > 0 orelse atomics:get(Sh, 2) =/= 0 of
+        true -> {reply, ready, St#st{waiter = undefined}};
+        false -> {reply, wait, St#st{waiter = Self}}
+    end;
 handle_call({unidle, Self}, _From, #st{waiter = Self} = St) ->
     {reply, ok, St#st{waiter = undefined}};
 handle_call({unidle, _}, _From, St) ->
@@ -172,6 +211,25 @@ handle_call({close, Fd}, _From, #st{files = Fs} = St) ->
         true -> {reply, ok, St#st{files = maps:remove(Fd, Fs)}};
         false -> {reply, {error, badf}, St}
     end;
+handle_call({vsock_init, _, _}, _From, #st{vsock = undefined} = St) ->
+    {reply, ?ENODEV, St};
+handle_call({vsock_init, Cid, RxMax}, _From, #st{vsock = V} = St) ->
+    uk_vsock:device_ready(V, Cid, RxMax),
+    {reply, 0, St};
+handle_call(vsock_rx_len, _From, #st{vsock_rx = Q} = St) ->
+    case queue:peek(Q) of
+        {value, P} -> {reply, byte_size(P), St};
+        empty -> {reply, 0, St}
+    end;
+handle_call(vsock_recv, _From, #st{vsock_rx = Q} = St) ->
+    case queue:out(Q) of
+        {{value, P}, Q1} -> {reply, P, St#st{vsock_rx = Q1}};
+        {empty, _} -> {reply, none, St}
+    end;
+handle_call(console, _From, St) ->
+    {reply, St#st.console, St};
+handle_call(vsock, _From, St) ->
+    {reply, St#st.vsock, St};
 handle_call(info, _From, St) ->
     {reply, #{tasks => map_size(St#st.task_pids), parked => map_size(St#st.tasks),
               input => byte_size(St#st.input), cols => St#st.cols,
@@ -182,6 +240,9 @@ handle_cast({input, Bytes}, #st{input = In, shared = Sh} = St) ->
     atomics:put(Sh, 1, byte_size(In1)),
     raise(?IRQ_CONSOLE, St),
     {noreply, wake(St#st{input = In1})};
+handle_cast({vsock_deliver, Packet}, #st{vsock_rx = Q} = St) ->
+    raise(?IRQ_VSOCK, St),
+    {noreply, wake(St#st{vsock_rx = queue:in(Packet, Q)})};
 handle_cast({size, Cols, Rows}, St) ->
     raise(?IRQ_CONSOLE, St),
     {noreply, wake(St#st{cols = Cols, rows = Rows})};
@@ -194,7 +255,7 @@ handle_cast({halt, Code}, #st{owner = Owner, stderr = E} = St) ->
                  253 -> {panic, string:trim(E)};
                  _ -> halt
              end,
-    Owner ! {unkernel_exit, Code, Reason},
+    Owner ! {unkernel_exit, self(), Code, Reason},
     {stop, normal, St}.
 
 %% A task process that ends on its own has either trapped or, for `_start'
@@ -202,7 +263,7 @@ handle_cast({halt, Code}, #st{owner = Owner, stderr = E} = St) ->
 handle_info({'EXIT', Pid, Why}, #st{task_pids = Ps, owner = Owner} = St) ->
     case maps:take(Pid, Ps) of
         {Entry, Ps1} when Why =/= killed ->
-            Owner ! {unkernel_exit, 254, {task_ended, Entry, Why}},
+            Owner ! {unkernel_exit, self(), 254, {task_ended, Entry, Why}},
             {stop, normal, St#st{task_pids = Ps1}};
         {_, Ps1} ->
             {noreply, St#st{task_pids = Ps1}};
@@ -211,6 +272,15 @@ handle_info({'EXIT', Pid, Why}, #st{task_pids = Ps, owner = Owner} = St) ->
     end;
 handle_info(_Msg, St) ->
     {noreply, St}.
+
+%% The tasks are linked to this process but do not stop with it on their
+%% own: a stop is normal, and a parked task waits for a message forever.
+terminate(_Why, #st{task_pids = Ps, console = Console, vsock = Vsock}) ->
+    _ = [exit(P, kill) || P <- maps:keys(Ps)],
+    _ = [exit(P, kill) || P <- [Console, Vsock], is_pid(P)],
+    _ = persistent_term:erase({?MODULE, context}),
+    _ = persistent_term:erase({?MODULE, shared}),
+    ok.
 
 %%% -------------------------------------------------------------- helpers ---
 
@@ -226,7 +296,7 @@ park(Task, Pid, #st{tasks = Ts} = St) -> St#st{tasks = Ts#{Task => Pid}}.
 resume(Next, Prev, #st{tasks = Ts, owner = Owner} = St) ->
     case maps:take(Next, Ts) of
         {Pid, Ts1} -> Pid ! {uk_resume, Prev}, St#st{tasks = Ts1};
-        error -> Owner ! {unkernel_exit, 254, {unknown_task, Next}}, St
+        error -> Owner ! {unkernel_exit, self(), 254, {unknown_task, Next}}, St
     end.
 
 wake(#st{waiter = undefined} = St) -> St;
