@@ -23,6 +23,11 @@ switch hands control from one process to the next, so exactly one of them
 runs wasm at a time. A new task starts by calling the `ret_from_fork` export
 in a new process.
 
+A task takes the instance from `persistent_term`, never from a closure or a
+message. An instance holds every lowered function body of the kernel, and
+copying it into each task's heap (about 420 MiB a task) made the
+collections three quarters of the boot.
+
 erlang_wasm keeps an instance's globals and tables with the call that runs
 them and writes them back at its end. So the task that parks commits them
 (`wasm_instance:commit_inflight/0`) and the one that resumes reads them

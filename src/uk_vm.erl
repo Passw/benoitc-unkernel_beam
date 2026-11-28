@@ -159,8 +159,8 @@ init(Opts) ->
     persistent_term:put({?MODULE, context}, #{inst => Inst, irq_addr => IrqAddr,
                                                console => Console, t0 => T0,
                                                vsock => Vsock}),
-    _ = spawn_task(St, <<"_start">>, []),
-    {ok, St}.
+    {_, St1} = spawn_task(St, <<"_start">>, []),
+    {ok, St1}.
 
 handle_call({switch, Prev, Next, IsNew, PrevDead, Self}, _From, St0) ->
     St1 = case PrevDead of
@@ -294,11 +294,18 @@ terminate(_Why, #st{task_pids = Ps, console = Console, vsock = Vsock, ninep = P9
 
 %%% -------------------------------------------------------------- helpers ---
 
-spawn_task(#st{inst = Inst, task_pids = Ps} = St, Entry, Args) ->
-    Pid = spawn_link(fun() -> run_task(Inst, Entry, Args) end),
+%% The task takes the instance from `persistent_term', which hands out a
+%% reference and never a copy. Captured in the closure instead, the whole
+%% instance, every lowered function body of the kernel, was copied onto each
+%% task's heap without its sharing (about 420 MiB a task), and every full
+%% collection of the task copied it again: three quarters of the boot was
+%% spent collecting.
+spawn_task(#st{task_pids = Ps} = St, Entry, Args) ->
+    Pid = spawn_link(fun() -> run_task(Entry, Args) end),
     {Pid, St#st{task_pids = Ps#{Pid => {Entry, Args}}}}.
 
-run_task(Inst, Entry, Args) ->
+run_task(Entry, Args) ->
+    #{inst := Inst} = persistent_term:get({?MODULE, context}),
     exit({returned, wasm:call(Inst, Entry, Args, limits())}).
 
 park(Task, Pid, #st{tasks = Ts} = St) -> St#st{tasks = Ts#{Task => Pid}}.

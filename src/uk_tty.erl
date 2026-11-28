@@ -36,8 +36,8 @@ vsock connection, which then carries that TCP stream byte for byte.
 -define(VERSION, 1).
 -define(MAX_WRITE, 4096).
 -define(RETRY_MS, 1000).
-%% The base shell boots in about three minutes on the interpreter, and kwtty
-%% starts after it, so the default wait for the server is long.
+%% The base shell boots in about a minute and a half on the interpreter, and
+%% kwtty starts after it, so the default wait for the server is long.
 -define(OPEN_TIMEOUT, 300000).
 -define(MAX_BUFFER, 64 bsl 20).
 

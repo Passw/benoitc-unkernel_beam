@@ -3,7 +3,7 @@
 The whole machine: boot the kernel once and drive it through the public
 API, as a user would.
 
-A boot takes about three minutes on the interpreter, so this suite runs
+A boot takes about a minute and a half on the interpreter, so this suite runs
 only when `UNKERNEL_BOOT=1` is set and `priv/unkernel.wasm` is there
 (`make fetch`); it skips otherwise. CI sets it.
 """.
@@ -41,7 +41,7 @@ init_per_suite(Config) ->
         {"1", false} ->
             {fail, "UNKERNEL_BOOT=1 but no priv/unkernel.wasm: run make fetch"};
         _ ->
-            {skip, "set UNKERNEL_BOOT=1 to boot the kernel (about three minutes)"}
+            {skip, "set UNKERNEL_BOOT=1 to boot the kernel (about a minute and a half)"}
     end.
 
 end_per_suite(Config) ->
