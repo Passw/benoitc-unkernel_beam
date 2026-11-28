@@ -25,7 +25,7 @@ One machine runs per node: the process is registered as `uk_vm`.
 -behaviour(gen_server).
 
 -export([start_link/1, stop/1]).
--export([input/1, input/2, console_size/3, console/1, vsock/1]).
+-export([input/1, input/2, console_size/3, console/1, vsock/1, ninep/1]).
 -export([switch/5, idle/1, unidle/1, read_stdin/1, stdin_queued/0,
          take_irqs/0, open/1, read_file/2, close/1, file_size/1,
          halt/1, stderr/1, info/0]).
@@ -42,7 +42,7 @@ One machine runs per node: the process is registered as `uk_vm`.
 -record(st, {inst, irq_addr, input = <<>>, waiter, files = #{}, next_fd = 4,
              initrd = <<>>, tasks = #{}, task_pids = #{}, cols = 80, rows = 24,
              console, owner, stderr = <<>>, t0, shared,
-             vsock, vsock_rx = queue:new()}).
+             vsock, vsock_rx = queue:new(), ninep}).
 
 %%% ------------------------------------------------------------------ api ---
 
@@ -70,6 +70,9 @@ console(Vm) -> gen_server:call(Vm, console).
 
 -doc "The host's end of vsock, or `undefined` when the device is left out.".
 vsock(Vm) -> gen_server:call(Vm, vsock).
+
+-doc "The 9p server (`uk_9p`), or `undefined` without vsock.".
+ninep(Vm) -> gen_server:call(Vm, ninep).
 
 %% The calls below are made from task processes, inside host functions.
 
@@ -139,6 +142,10 @@ init(Opts) ->
                 false ->
                     undefined
             end,
+    Ninep = case Vsock of
+                undefined -> undefined;
+                _ -> {ok, P9} = uk_9p:start_link(Vsock), P9
+            end,
     uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd))),
     %% The terminal this node runs in, when it is one; 80 by 24 otherwise.
     {Cols, Rows} = case {io:columns(), io:rows()} of
@@ -147,7 +154,8 @@ init(Opts) ->
                    end,
     St = #st{inst = Inst, irq_addr = IrqAddr, initrd = Initrd,
              console = Console, owner = Owner, t0 = T0,
-             shared = Shared, cols = Cols, rows = Rows, vsock = Vsock},
+             shared = Shared, cols = Cols, rows = Rows, vsock = Vsock,
+             ninep = Ninep},
     persistent_term:put({?MODULE, context}, #{inst => Inst, irq_addr => IrqAddr,
                                                console => Console, t0 => T0,
                                                vsock => Vsock}),
@@ -230,6 +238,8 @@ handle_call(console, _From, St) ->
     {reply, St#st.console, St};
 handle_call(vsock, _From, St) ->
     {reply, St#st.vsock, St};
+handle_call(ninep, _From, St) ->
+    {reply, St#st.ninep, St};
 handle_call(info, _From, St) ->
     {reply, #{tasks => map_size(St#st.task_pids), parked => map_size(St#st.tasks),
               input => byte_size(St#st.input), cols => St#st.cols,
@@ -275,9 +285,9 @@ handle_info(_Msg, St) ->
 
 %% The tasks are linked to this process but do not stop with it on their
 %% own: a stop is normal, and a parked task waits for a message forever.
-terminate(_Why, #st{task_pids = Ps, console = Console, vsock = Vsock}) ->
+terminate(_Why, #st{task_pids = Ps, console = Console, vsock = Vsock, ninep = P9}) ->
     _ = [exit(P, kill) || P <- maps:keys(Ps)],
-    _ = [exit(P, kill) || P <- [Console, Vsock], is_pid(P)],
+    _ = [exit(P, kill) || P <- [P9, Console, Vsock], is_pid(P)],
     _ = persistent_term:erase({?MODULE, context}),
     _ = persistent_term:erase({?MODULE, shared}),
     ok.
@@ -325,10 +335,8 @@ custom(#module{customs = Cs}, Name) ->
     end.
 
 global(Inst, Name) ->
-    case wasm:get_global(Inst, Name) of
-        {ok, [V]} -> V;
-        {ok, V} when is_integer(V) -> V
-    end.
+    {ok, [V]} = wasm:get_global(Inst, Name),
+    V.
 
 banner(Inst, MiB, Cmdline, InitrdBytes) ->
     Addr = global(Inst, <<"linux_banner">>),

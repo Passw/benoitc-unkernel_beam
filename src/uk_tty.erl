@@ -29,6 +29,7 @@ vsock connection, which then carries that TCP stream byte for byte.
 
 -export_type([session/0]).
 
+-doc "A program running in the guest: its session process.".
 -type session() :: pid().
 
 -define(PORT, 1022).
@@ -84,6 +85,8 @@ owns the session. `Opts`:
 - `env`, a map of environment variables; `cwd`; `user`, a name or uid;
 - `timeout`, how long to wait for the guest's kwtty, in milliseconds.
 """.
+-spec open(pid(), pty | pipes, unicode:chardata() | undefined, [unicode:chardata()], map()) ->
+          {ok, session()} | {error, term()}.
 open(Vsock, Kind, File, Args, Opts) when Kind =:= pty; Kind =:= pipes ->
     Payload = open_payload(Kind, File, Args, Opts),
     case handshake(Vsock, Payload, Opts) of
@@ -105,6 +108,8 @@ Run `File` with `Args` on pipes, feed it `input`, and wait for it to end:
 `max_buffer`, the most bytes kept from each output (64 MiB unless set); a
 program that writes more gets `SIGKILL` and the call `{error, enobufs}`.
 """.
+-spec exec(pid(), unicode:chardata(), [unicode:chardata()], map()) ->
+          {ok, unkernel_beam:exec_result()} | {error, term()}.
 exec(Vsock, File, Args, Opts) when File =/= undefined ->
     case open(Vsock, pipes, File, Args, Opts) of
         {ok, S} ->
@@ -129,6 +134,7 @@ guest needs no network. Answers the vsock connection, owned by the caller:
 half-close. `{error, econnrefused}` when nothing listens on `Port`.
 `Opts`: `timeout`, and `active` as `uk_vsock:connect/3` takes it.
 """.
+-spec connect(pid(), 1..65535, map()) -> {ok, uk_vsock:conn()} | {error, term()}.
 connect(Vsock, Port, Opts) when is_integer(Port), Port >= 1, Port =< 65535 ->
     Payload = iolist_to_binary([<<?VERSION:16/little>>, size_bytes(0, 0),
                                 opt(?O_CONNECT, <<Port:16/little>>)]),
@@ -147,21 +153,27 @@ connect(Vsock, Port, Opts) when is_integer(Port), Port >= 1, Port =< 65535 ->
     end.
 
 -doc "Send `Bytes` to the program: what is typed on a pty, stdin on pipes.".
+-spec write(session(), iodata()) -> ok | {error, closed}.
 write(S, Bytes) -> call(S, {write, iolist_to_binary(Bytes)}).
 
 -doc "Resize the pty; the program gets `SIGWINCH`.".
+-spec resize(session(), non_neg_integer(), non_neg_integer()) -> ok | {error, closed}.
 resize(S, Cols, Rows) -> call(S, {resize, Cols, Rows}).
 
 -doc "`SIGHUP` on a pty, `SIGTERM` on pipes.".
+-spec kill(session()) -> ok | {error, closed}.
 kill(S) -> call(S, {kill, default}).
 
 -doc "Send a signal by name: `<<\"KILL\">>`, `\"SIGINT\"`, `'TERM'`.".
+-spec kill(session(), atom() | unicode:chardata()) -> ok | {error, closed}.
 kill(S, Signal) -> call(S, {kill, signal_name(Signal)}).
 
 -doc "End of file on the program's stdin, for a program on pipes.".
+-spec eof(session()) -> ok | {error, closed}.
 eof(S) -> call(S, eof).
 
 -doc "Hang up and end the session.".
+-spec close(session()) -> ok | {error, closed}.
 close(S) -> call(S, close).
 
 call(S, Msg) ->

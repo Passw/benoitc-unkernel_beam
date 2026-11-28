@@ -30,15 +30,18 @@ has room for all of it.
 -behaviour(gen_server).
 
 -export([start_link/1]).
--export([connect/2, connect/3, listen/2, unlisten/1, send/2, recv/2,
+-export([connect/2, connect/3, listen/2, listen/3, unlisten/1, send/2, recv/2,
          shutdown/1, close/1, setopts/2, unrecv/2, controlling_process/2]).
 -export([from_guest/2, device_ready/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -export_type([conn/0, listener/0]).
 
+-doc "A connection to a guest program.".
 -opaque conn() :: {uk_vsock, pid(), reference()}.
+-doc "A port the host listens on.".
 -opaque listener() :: {uk_vsock_listener, pid(), non_neg_integer()}.
+-type opts() :: #{timeout => timeout(), active => boolean()}.
 
 -define(HOST_CID, 2).
 -define(HDR, 44).
@@ -87,6 +90,7 @@ order; the machine queues it on the device and raises the vsock interrupt.
 start_link(Deliver) -> gen_server:start_link(?MODULE, Deliver, []).
 
 -doc #{equiv => connect(Vsock, Port, #{})}.
+-spec connect(pid(), non_neg_integer()) -> {ok, conn()} | {error, term()}.
 connect(Vsock, Port) -> connect(Vsock, Port, #{}).
 
 -doc """
@@ -95,18 +99,29 @@ Connect to a guest program listening on vsock port `Port`. `Opts`:
 default) to get data as messages, `false` to read it with `recv/2`.
 Answers `{error, econnrefused}` when nothing listens there.
 """.
+-spec connect(pid(), non_neg_integer(), opts()) -> {ok, conn()} | {error, term()}.
 connect(Vsock, Port, Opts) when is_integer(Port), Port >= 0, Port =< ?LAST_PORT ->
     Timeout = maps:get(timeout, Opts, ?CONNECT_TIMEOUT),
     Active = maps:get(active, Opts, true),
     call(Vsock, {connect, Port, Timeout, Active}).
 
+-doc #{equiv => listen(Vsock, Port, #{})}.
+-spec listen(pid(), non_neg_integer()) -> {ok, listener()} | {error, eaddrinuse}.
+listen(Vsock, Port) -> listen(Vsock, Port, #{}).
+
 -doc """
 Listen on vsock port `Port`, where guest programs connect to CID 2. The
 caller gets `{vsock_connection, Listener, Conn}` for each, and owns `Conn`.
+`Opts`: `active`, as `connect/3` takes it, for the accepted connections;
+`false` when you hand them to another process before reading.
 """.
-listen(Vsock, Port) when is_integer(Port), Port >= 0, Port =< ?LAST_PORT ->
-    call(Vsock, {listen, Port}).
+-spec listen(pid(), non_neg_integer(), #{active => boolean()}) ->
+          {ok, listener()} | {error, eaddrinuse}.
+listen(Vsock, Port, Opts) when is_integer(Port), Port >= 0, Port =< ?LAST_PORT ->
+    call(Vsock, {listen, Port, maps:get(active, Opts, true)}).
 
+-doc "Stop listening; guest programs that connect now are refused.".
+-spec unlisten(listener()) -> ok.
 unlisten({uk_vsock_listener, Pid, Port}) -> call(Pid, {unlisten, Port}).
 
 -doc """
@@ -114,6 +129,7 @@ Send `Data`. It returns once the guest has room for all of it, or
 `{error, closed}` when the connection is closed or the guest has shut down
 its receiving side.
 """.
+-spec send(conn(), iodata()) -> ok | {error, closed}.
 send({uk_vsock, Pid, Ref}, Data) ->
     call(Pid, {send, Ref, iolist_to_binary(Data)}).
 
@@ -122,28 +138,34 @@ For a connection with `active => false`: what has arrived, waiting up to
 `Timeout` for something, or `{error, closed}` once the guest sends nothing
 more and everything has been read.
 """.
+-spec recv(conn(), timeout()) -> {ok, binary()} | {error, closed | timeout | einval}.
 recv({uk_vsock, Pid, Ref}, Timeout) -> call(Pid, {recv, Ref, Timeout}).
 
 -doc "Send nothing more (a half-close); the guest reads end of file.".
+-spec shutdown(conn()) -> ok | {error, closed}.
 shutdown({uk_vsock, Pid, Ref}) -> call(Pid, {shutdown, Ref}).
 
 -doc """
 Close: what is still being sent is sent, what arrives is dropped, and the
 connection ends when the guest has closed its side too.
 """.
+-spec close(conn() | listener()) -> ok | {error, closed}.
 close({uk_vsock, Pid, Ref}) -> call(Pid, {close, Ref});
 close({uk_vsock_listener, _, _} = L) -> unlisten(L).
 
 -doc "`[{active, true | false}]`.".
+-spec setopts(conn(), [{active, boolean()}]) -> ok | {error, closed}.
 setopts({uk_vsock, Pid, Ref}, Opts) -> call(Pid, {setopts, Ref, Opts}).
 
 -doc """
 Put `Bytes` back in front of what is still to be read, as if they had just
 arrived.
 """.
+-spec unrecv(conn(), iodata()) -> ok | {error, closed}.
 unrecv({uk_vsock, Pid, Ref}, Bytes) -> call(Pid, {unrecv, Ref, iolist_to_binary(Bytes)}).
 
 -doc "Give the connection, and its messages, to `NewOwner`. Only the owner can.".
+-spec controlling_process(conn(), pid()) -> ok | {error, closed | not_owner}.
 controlling_process({uk_vsock, Pid, Ref}, NewOwner) ->
     call(Pid, {controlling_process, Ref, NewOwner}).
 
@@ -175,17 +197,17 @@ handle_call({connect, Port, Timeout, Active}, {Owner, _} = From, St0) ->
             connect_timer = erlang:start_timer(Timeout, self(), {connect, Ref})},
     C = out(C0, ?OP_REQUEST, 0, <<>>, St1),
     {noreply, put_conn(C, St1)};
-handle_call({listen, Port}, {Owner, _}, #st{listeners = Ls} = St) ->
+handle_call({listen, Port, Active}, {Owner, _}, #st{listeners = Ls} = St) ->
     case maps:is_key(Port, Ls) of
         true -> {reply, {error, eaddrinuse}, St};
         false ->
-            L = {Owner, monitor(process, Owner)},
+            L = {Owner, monitor(process, Owner), Active},
             {reply, {ok, {uk_vsock_listener, self(), Port}},
              St#st{listeners = Ls#{Port => L}}}
     end;
 handle_call({unlisten, Port}, _From, #st{listeners = Ls} = St) ->
     case maps:take(Port, Ls) of
-        {{_, Mon}, Ls1} -> demonitor(Mon, [flush]), {reply, ok, St#st{listeners = Ls1}};
+        {{_, Mon, _}, Ls1} -> demonitor(Mon, [flush]), {reply, ok, St#st{listeners = Ls1}};
         error -> {reply, ok, St}
     end;
 handle_call({Op, Ref, _} = Req, From, St) when Op =:= send; Op =:= recv;
@@ -275,10 +297,10 @@ stream_pkt(#{src_port := Src, dst_port := Dst, op := Op} = H, Payload, St) ->
 
 accept(#{src_port := Src, dst_port := Dst} = H, #st{listeners = Ls} = St) ->
     case maps:find(Dst, Ls) of
-        {ok, {Owner, _}} ->
+        {ok, {Owner, _, Active}} ->
             Ref = make_ref(),
             C0 = #c{ref = Ref, key = {Dst, Src}, state = established, owner = Owner,
-                    mon = monitor(process, Owner),
+                    mon = monitor(process, Owner), active = Active,
                     peer_buf = maps:get(buf_alloc, H), peer_fwd = maps:get(fwd_cnt, H)},
             C = out(C0, ?OP_RESPONSE, 0, <<>>, St),
             Owner ! {vsock_connection, {uk_vsock_listener, self(), Dst}, handle(C)},
@@ -581,7 +603,7 @@ owner_down(Mon, #st{conns = Cs, listeners = Ls} = St) ->
         [C] ->
             put_conn(close_conn(C#c{mon = undefined}, St), St);
         [] ->
-            St#st{listeners = maps:filter(fun(_, {_, M}) -> M =/= Mon end, Ls)}
+            St#st{listeners = maps:filter(fun(_, {_, M, _}) -> M =/= Mon end, Ls)}
     end.
 
 %%% ------------------------------------------------------------- helpers ---
