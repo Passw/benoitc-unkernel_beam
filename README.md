@@ -114,7 +114,10 @@ one CPU, 128 MiB of memory, a console, vsock, and the host directories you
 share over 9p. Nothing else is attached: no disk, so no Alpine or Debian;
 no network; no display, input, sound or shared memory, each of which the
 kernel reports as absent at boot. The kernel's
-user-code JIT is off, because it asks the host to compile wasm at run time.
+user-code JIT is off. erlang_wasm can compile and run the blocks it
+generates, but it compiles a block only after the block has run 2^17 guest
+instructions, which takes close to a second here: a short shell loop gained
+nothing, and a long sort 1.45x.
 
 `compile => true` turns on erlang_wasm's compiled tier, and changes nothing
 measurable here: the tier compiles once enough calls into the module have
