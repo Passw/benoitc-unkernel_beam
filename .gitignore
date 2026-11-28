@@ -1,0 +1,5 @@
+_build/
+priv/unkernel.wasm
+priv/unkernel-*.tgz
+*.beam
+erl_crash.dump

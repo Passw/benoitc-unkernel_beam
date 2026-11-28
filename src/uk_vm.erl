@@ -1,0 +1,272 @@
+-module(uk_vm).
+-moduledoc """
+One unkernel machine: the kernel's instance, and everything the host keeps
+for it between calls.
+
+The kernel runs each of its tasks on a stack of its own. Under JavaScript
+that is JSPI: `wasm_switch_to` suspends one stack and resumes another. Here a
+task is an Erlang process calling into the same instance, and a switch hands
+control from one process to the next, so exactly one of them runs wasm at a
+time. The instance's mutable state, its globals and tables, travels with the
+switch: the process that parks commits it (`wasm_instance:commit_inflight/0`)
+and the one that resumes reads it back (`wasm_instance:refresh_inflight/0`),
+which is how erlang_wasm runs cooperative component threads.
+
+This process builds the instance and owns it, so a task process may stop
+without taking the machine down. It never calls into wasm itself: it holds
+what more than one task process needs, the console input, the files the WASI
+host offers, which process each parked task is waiting in, and the idle task
+to wake when input arrives.
+""".
+-behaviour(gen_server).
+
+-export([start_link/1, stop/0]).
+-export([input/1, console_size/2]).
+-export([switch/5, idle/1, unidle/1, read_stdin/1, stdin_queued/0,
+         take_irqs/0, open/1, read_file/2, close/1, file_size/1,
+         halt/1, stderr/1, info/0]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+
+-include_lib("wasm/include/wasm.hrl").
+
+%% Bits of the kernel's IRQ word, as the JavaScript host sets them.
+-define(IRQ_CONSOLE, 2).
+
+-record(st, {inst, irq_addr, input = <<>>, waiter, files = #{}, next_fd = 4,
+             initrd = <<>>, tasks = #{}, task_pids = #{}, cols = 80, rows = 24,
+             console, owner, stderr = <<>>, t0, shared}).
+
+%%% ------------------------------------------------------------------ api ---
+
+-doc """
+Boot a machine. `Opts`: `console`, the pid that writes the guest's output;
+`owner`, told `{unkernel_exit, Code, Reason}` when the kernel stops;
+`memory_mib`, guest memory, 128 unless set; `cmdline`, extra kernel
+arguments after the bundled ones; `compile`, `true` to let erlang_wasm's
+compiled tier translate the hottest functions to BEAM code.
+""".
+start_link(Opts) ->
+    gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, []).
+
+stop() -> gen_server:stop(?MODULE).
+
+-doc "Bytes typed at the console.".
+input(Bytes) -> gen_server:cast(?MODULE, {input, Bytes}).
+
+console_size(Cols, Rows) -> gen_server:cast(?MODULE, {size, Cols, Rows}).
+
+%% The calls below are made from task processes, inside host functions.
+
+switch(Prev, Next, IsNew, PrevDead, Self) ->
+    gen_server:call(?MODULE, {switch, Prev, Next, IsNew, PrevDead, Self}, infinity).
+
+idle(Self) -> gen_server:call(?MODULE, {idle, Self}, infinity).
+unidle(Self) -> gen_server:call(?MODULE, {unidle, Self}, infinity).
+read_stdin(Want) -> gen_server:call(?MODULE, {read_stdin, Want}, infinity).
+open(Name) -> gen_server:call(?MODULE, {open, Name}, infinity).
+read_file(Fd, Want) -> gen_server:call(?MODULE, {read_file, Fd, Want}, infinity).
+close(Fd) -> gen_server:call(?MODULE, {close, Fd}, infinity).
+file_size(Fd) -> gen_server:call(?MODULE, {file_size, Fd}, infinity).
+halt(Code) -> gen_server:cast(?MODULE, {halt, Code}).
+stderr(Bytes) -> gen_server:cast(?MODULE, {stderr, Bytes}).
+info() -> gen_server:call(?MODULE, info).
+
+%% Read without a message: the shared counters, which a task asks on every
+%% clock read.
+stdin_queued() -> atomics:get(shared(), 1).
+take_irqs() -> atomics:exchange(shared(), 2, 0).
+
+shared() -> persistent_term:get({?MODULE, shared}).
+
+%%% ------------------------------------------------------------- callbacks ---
+
+init(Opts) ->
+    process_flag(trap_exit, true),
+    Shared = atomics:new(2, [{signed, false}]),
+    persistent_term:put({?MODULE, shared}, Shared),
+    Path = maps:get(module, Opts, filename:join(code:priv_dir(unkernel_beam), "unkernel.wasm")),
+    {ok, Bin} = file:read_file(Path),
+    {ok, Mod} = wasm:compile(Bin),
+    Initrd = custom(Mod, <<"unkernel.initrd">>),
+    Cmdline = string:trim(<<(custom(Mod, <<"unkernel.cmdline">>))/binary, " ",
+                            (maps:get(cmdline, Opts, <<>>))/binary>>),
+    MiB = maps:get(memory_mib, Opts, 128),
+    {ok, Mem} = wasm_memory:new(MiB * 16, MiB * 16),
+    T0 = erlang:monotonic_time(nanosecond),
+    put(uk_t0, T0),
+    Imports = uk_host:imports(Mod, #{args => [<<"vmlinux">>, Cmdline], t0 => T0}),
+    Tier = case maps:get(compile, Opts, false) of
+               true -> #{compile => true};
+               false -> #{}
+           end,
+    {ok, Inst} = wasm:instantiate(Mod, Imports#{{<<"env">>, <<"memory">>} => Mem},
+                                  maps:merge(limits(), Tier)),
+    IrqAddr = global(Inst, <<"wasm_host_irqs">>),
+    Console = maps:get(console, Opts),
+    uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd))),
+    %% The terminal this node runs in, when it is one; 80 by 24 otherwise.
+    {Cols, Rows} = case {io:columns(), io:rows()} of
+                       {{ok, C}, {ok, R}} -> {C, R};
+                       _ -> {80, 24}
+                   end,
+    St = #st{inst = Inst, irq_addr = IrqAddr, initrd = Initrd,
+             console = Console, owner = maps:get(owner, Opts), t0 = T0,
+             shared = Shared, cols = Cols, rows = Rows},
+    persistent_term:put({?MODULE, context}, #{inst => Inst, irq_addr => IrqAddr,
+                                               console => Console, t0 => T0}),
+    _ = spawn_task(St, <<"_start">>, []),
+    {ok, St}.
+
+handle_call({switch, Prev, Next, IsNew, PrevDead, Self}, _From, St0) ->
+    St1 = case PrevDead of
+              true -> St0;
+              false -> park(Prev, Self, St0)
+          end,
+    St2 = case IsNew of
+              true ->
+                  {_, St} = spawn_task(St1, <<"ret_from_fork">>, [Prev, Next]),
+                  St;
+              false ->
+                  resume(Next, Prev, St1)
+          end,
+    case PrevDead of
+        %% A dead task's stack is never resumed. Its process waits in the
+        %% host call and is killed outright, so nothing on its way out can
+        %% write the instance's state over the live task's.
+        true -> exit(Self, kill), {reply, ok, St2};
+        false -> {reply, ok, St2}
+    end;
+handle_call({idle, Self}, _From, #st{input = In} = St) when byte_size(In) > 0 ->
+    _ = Self,
+    {reply, ready, St#st{waiter = undefined}};
+handle_call({idle, Self}, _From, St) ->
+    {reply, wait, St#st{waiter = Self}};
+handle_call({unidle, Self}, _From, #st{waiter = Self} = St) ->
+    {reply, ok, St#st{waiter = undefined}};
+handle_call({unidle, _}, _From, St) ->
+    {reply, ok, St};
+handle_call({read_stdin, Want}, _From, #st{input = In, shared = Sh} = St) ->
+    N = min(Want, byte_size(In)),
+    <<Got:N/binary, Rest/binary>> = In,
+    atomics:put(Sh, 1, byte_size(Rest)),
+    {reply, Got, St#st{input = Rest}};
+handle_call({open, <<"initrd">>}, _From, #st{files = Fs, next_fd = Fd} = St) ->
+    {reply, {ok, Fd}, St#st{files = Fs#{Fd => 0}, next_fd = Fd + 1}};
+handle_call({open, _}, _From, St) ->
+    {reply, {error, noent}, St};
+handle_call({read_file, Fd, Want}, _From, #st{files = Fs, initrd = I} = St) ->
+    case maps:find(Fd, Fs) of
+        {ok, Pos} ->
+            N = max(0, min(Want, byte_size(I) - Pos)),
+            {reply, {ok, binary:part(I, Pos, N)}, St#st{files = Fs#{Fd := Pos + N}}};
+        error ->
+            {reply, {error, badf}, St}
+    end;
+handle_call({file_size, Fd}, _From, #st{files = Fs, initrd = I} = St) ->
+    case maps:is_key(Fd, Fs) of
+        true -> {reply, {ok, byte_size(I)}, St};
+        false -> {reply, {error, badf}, St}
+    end;
+handle_call({close, Fd}, _From, #st{files = Fs} = St) ->
+    case maps:is_key(Fd, Fs) of
+        true -> {reply, ok, St#st{files = maps:remove(Fd, Fs)}};
+        false -> {reply, {error, badf}, St}
+    end;
+handle_call(info, _From, St) ->
+    {reply, #{tasks => map_size(St#st.task_pids), parked => map_size(St#st.tasks),
+              input => byte_size(St#st.input), cols => St#st.cols,
+              rows => St#st.rows}, St}.
+
+handle_cast({input, Bytes}, #st{input = In, shared = Sh} = St) ->
+    In1 = <<In/binary, Bytes/binary>>,
+    atomics:put(Sh, 1, byte_size(In1)),
+    raise(?IRQ_CONSOLE, St),
+    {noreply, wake(St#st{input = In1})};
+handle_cast({size, Cols, Rows}, St) ->
+    raise(?IRQ_CONSOLE, St),
+    {noreply, wake(St#st{cols = Cols, rows = Rows})};
+handle_cast({stderr, Bytes}, #st{stderr = E} = St) ->
+    All = <<E/binary, Bytes/binary>>,
+    Keep = binary:part(All, max(0, byte_size(All) - 4096), min(4096, byte_size(All))),
+    {noreply, St#st{stderr = Keep}};
+handle_cast({halt, Code}, #st{owner = Owner, stderr = E} = St) ->
+    Reason = case Code of
+                 253 -> {panic, string:trim(E)};
+                 _ -> halt
+             end,
+    Owner ! {unkernel_exit, Code, Reason},
+    {stop, normal, St}.
+
+%% A task process that ends on its own has either trapped or, for `_start'
+%% and `ret_from_fork', returned, which the kernel never does.
+handle_info({'EXIT', Pid, Why}, #st{task_pids = Ps, owner = Owner} = St) ->
+    case maps:take(Pid, Ps) of
+        {Entry, Ps1} when Why =/= killed ->
+            Owner ! {unkernel_exit, 254, {task_ended, Entry, Why}},
+            {stop, normal, St#st{task_pids = Ps1}};
+        {_, Ps1} ->
+            {noreply, St#st{task_pids = Ps1}};
+        error ->
+            {noreply, St}
+    end;
+handle_info(_Msg, St) ->
+    {noreply, St}.
+
+%%% -------------------------------------------------------------- helpers ---
+
+spawn_task(#st{inst = Inst, task_pids = Ps} = St, Entry, Args) ->
+    Pid = spawn_link(fun() -> run_task(Inst, Entry, Args) end),
+    {Pid, St#st{task_pids = Ps#{Pid => {Entry, Args}}}}.
+
+run_task(Inst, Entry, Args) ->
+    exit({returned, wasm:call(Inst, Entry, Args, limits())}).
+
+park(Task, Pid, #st{tasks = Ts} = St) -> St#st{tasks = Ts#{Task => Pid}}.
+
+resume(Next, Prev, #st{tasks = Ts, owner = Owner} = St) ->
+    case maps:take(Next, Ts) of
+        {Pid, Ts1} -> Pid ! {uk_resume, Prev}, St#st{tasks = Ts1};
+        error -> Owner ! {unkernel_exit, 254, {unknown_task, Next}}, St
+    end.
+
+wake(#st{waiter = undefined} = St) -> St;
+wake(#st{waiter = W} = St) -> W ! uk_wake, St#st{waiter = undefined}.
+
+%% The bits are applied by the task that runs next, inside one of its host
+%% calls: only one task runs wasm at a time, so nothing else can be writing
+%% the IRQ word then.
+raise(Bit, #st{shared = Sh}) ->
+    or_bits(Sh, Bit).
+
+or_bits(Sh, Bit) ->
+    Old = atomics:get(Sh, 2),
+    case atomics:compare_exchange(Sh, 2, Old, Old bor Bit) of
+        ok -> ok;
+        _ -> or_bits(Sh, Bit)
+    end.
+
+limits() ->
+    #{fuel => infinity, timeout => infinity, max_depth => 16384}.
+
+custom(#module{customs = Cs}, Name) ->
+    case lists:keyfind(Name, 1, Cs) of
+        {Name, Bytes} -> Bytes;
+        false -> <<>>
+    end.
+
+global(Inst, Name) ->
+    case wasm:get_global(Inst, Name) of
+        {ok, [V]} -> V;
+        {ok, V} when is_integer(V) -> V
+    end.
+
+banner(Inst, MiB, Cmdline, InitrdBytes) ->
+    Addr = global(Inst, <<"linux_banner">>),
+    Banner = case wasm:read_memory(Inst, Addr, 160) of
+                 {ok, B} -> hd(binary:split(B, <<0>>));
+                 _ -> <<>>
+             end,
+    iolist_to_binary(
+      io_lib:format("[unkernel_beam] ~ts~n[unkernel_beam] ~b MiB, initrd ~b KiB, cmdline \"~ts\"~n"
+                    "[unkernel_beam] booting on erlang_wasm; Ctrl-] quits~n",
+                    [string:trim(Banner), MiB, InitrdBytes div 1024, Cmdline])).

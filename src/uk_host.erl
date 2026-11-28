@@ -1,0 +1,328 @@
+-module(uk_host).
+-moduledoc """
+The kernel's imports: the WASI calls it makes and the `unkernel` host
+interface, as the JavaScript SDK implements them, for a machine with a
+console and no other device.
+
+Every function here runs in the task process that is executing wasm, inside
+the host call. It reaches guest memory through the call's context and the
+machine's shared state through `uk_vm`.
+
+Devices other than the console answer as the SDK does when they are absent:
+`-19` (`ENODEV`) from their init calls, nothing queued afterwards. The result
+arity of each stub is read from the module's own import types, so a stub can
+not answer the wrong number of values.
+""".
+
+-export([imports/2]).
+
+-include_lib("wasm/include/wasm.hrl").
+
+%% WASI errno values.
+-define(SUCCESS, 0).
+-define(AGAIN, 6).
+-define(BADF, 8).
+-define(INVAL, 28).
+-define(NOENT, 44).
+-define(NOTDIR, 54).
+-define(ROFS, 69).
+
+-define(EVENTTYPE_CLOCK, 0).
+-define(EVENTTYPE_FD_READ, 1).
+-define(EVENTTYPE_FD_WRITE, 2).
+
+-doc "Every function import of `Mod`, keyed as `wasm:instantiate/3` takes them.".
+imports(#module{imports = Imports} = Mod, Opts) ->
+    Args = [<<A/binary, 0>> || A <- maps:get(args, Opts)],
+    maps:from_list(
+      [{{M, N}, host(M, N, results(Mod, T), Args)}
+       || #import{module = M, name = N, desc = {func, T}} <- Imports]).
+
+%%% ---------------------------------------------------------------- wasi ---
+
+host(<<"wasi_snapshot_preview1">>, Name, _Results, Args) ->
+    wasi(Name, Args);
+host(<<"unkernel">>, <<"wasm_switch_to">>, _, _) ->
+    fun switch_to/2;
+host(<<"unkernel">>, <<"wasm_driver_console_size">>, _, _) ->
+    fun(_Ctx, []) ->
+        #{cols := C, rows := R} = uk_vm:info(),
+        {ok, [(min(R, 65535) bsl 16) bor min(C, 65535)]}
+    end;
+host(<<"unkernel">>, Name, Results, _) ->
+    Value = absent(Name),
+    fun(_Ctx, _Args) -> {ok, [Value || _ <- Results]} end.
+
+wasi(<<"args_sizes_get">>, Args) ->
+    fun(Ctx, [ArgcP, SizeP]) ->
+        put32(Ctx, ArgcP, length(Args)),
+        put32(Ctx, SizeP, iolist_size(Args)),
+        {ok, [?SUCCESS]}
+    end;
+wasi(<<"args_get">>, Args) ->
+    fun(Ctx, [ArgvP, BufP]) ->
+        lists:foldl(fun(A, {I, B}) ->
+                            put32(Ctx, ArgvP + 4 * I, B),
+                            ok = wasm:write_memory(Ctx, B, A),
+                            {I + 1, B + byte_size(A)}
+                    end, {0, BufP}, Args),
+        {ok, [?SUCCESS]}
+    end;
+wasi(<<"clock_time_get">>, _) ->
+    fun(Ctx, [Id, _Precision, TimeP]) ->
+        irqs(Ctx),
+        put64(Ctx, TimeP, clock_ns(Id)),
+        {ok, [?SUCCESS]}
+    end;
+wasi(<<"random_get">>, _) ->
+    fun(Ctx, [BufP, Len]) ->
+        ok = wasm:write_memory(Ctx, BufP, crypto:strong_rand_bytes(Len)),
+        {ok, [?SUCCESS]}
+    end;
+wasi(<<"proc_exit">>, _) ->
+    fun(_Ctx, [Code]) ->
+        uk_vm:halt(Code),
+        receive after infinity -> ok end
+    end;
+wasi(<<"sched_yield">>, _) ->
+    fun(Ctx, []) ->
+        irqs(Ctx),
+        erlang:yield(),
+        {ok, [?SUCCESS]}
+    end;
+wasi(<<"fd_write">>, _) ->
+    fun(Ctx, [Fd, IovsP, N, NWrittenP]) ->
+        Data = gather(Ctx, IovsP, N),
+        case Fd of
+            1 -> uk_console:write(console(), Data);
+            2 -> uk_vm:stderr(Data);
+            _ -> ok
+        end,
+        put32(Ctx, NWrittenP, byte_size(Data)),
+        {ok, [?SUCCESS]}
+    end;
+wasi(<<"fd_read">>, _) ->
+    fun(Ctx, [Fd, IovsP, N, NReadP]) -> fd_read(Ctx, Fd, IovsP, N, NReadP) end;
+wasi(<<"poll_oneoff">>, _) ->
+    fun(Ctx, [InP, OutP, N, NEventsP]) -> poll(Ctx, InP, OutP, N, NEventsP) end;
+wasi(<<"fd_prestat_get">>, _) ->
+    fun(Ctx, [3, BufP]) ->
+            ok = wasm:write_memory(Ctx, BufP, <<0:32/little, 1:32/little>>),
+            {ok, [?SUCCESS]};
+       (_Ctx, [_, _]) ->
+            {ok, [?BADF]}
+    end;
+wasi(<<"path_open">>, _) ->
+    fun(Ctx, [DirFd, _DirFlags, PathP, PathLen, OFlags, _RB, _RI, _FdFlags, OpenedP]) ->
+        path_open(Ctx, DirFd, PathP, PathLen, OFlags, OpenedP)
+    end;
+wasi(<<"fd_close">>, _) ->
+    fun(_Ctx, [Fd]) ->
+        case uk_vm:close(Fd) of
+            ok -> {ok, [?SUCCESS]};
+            {error, badf} -> {ok, [?BADF]}
+        end
+    end;
+wasi(<<"fd_filestat_get">>, _) ->
+    fun(Ctx, [Fd, BufP]) -> filestat(Ctx, Fd, BufP) end;
+wasi(Name, _) ->
+    fun(_Ctx, _Args) -> erlang:error({unimplemented_wasi, Name}) end.
+
+fd_read(Ctx, 0, IovsP, N, NReadP) ->
+    Iovs = iovecs(Ctx, IovsP, N),
+    Want = lists:sum([L || {_, L} <- Iovs]),
+    case uk_vm:read_stdin(Want) of
+        <<>> when N > 0 -> {ok, [?AGAIN]};
+        Got -> scatter(Ctx, Iovs, Got), put32(Ctx, NReadP, byte_size(Got)),
+               {ok, [?SUCCESS]}
+    end;
+fd_read(Ctx, Fd, IovsP, N, NReadP) ->
+    Iovs = iovecs(Ctx, IovsP, N),
+    Want = lists:sum([L || {_, L} <- Iovs]),
+    case uk_vm:read_file(Fd, Want) of
+        {ok, Got} -> scatter(Ctx, Iovs, Got), put32(Ctx, NReadP, byte_size(Got)),
+                     {ok, [?SUCCESS]};
+        {error, badf} -> {ok, [?BADF]}
+    end.
+
+path_open(_Ctx, DirFd, _PathP, _PathLen, _OFlags, _OpenedP) when DirFd =/= 3 ->
+    {ok, [?BADF]};
+path_open(_Ctx, _DirFd, _PathP, _PathLen, OFlags, _OpenedP) when OFlags band 9 =/= 0 ->
+    {ok, [?ROFS]};
+path_open(Ctx, _DirFd, PathP, PathLen, OFlags, OpenedP) ->
+    {ok, Path} = wasm:read_memory(Ctx, PathP, PathLen),
+    case uk_vm:open(strip_dots(Path)) of
+        {ok, _} when OFlags band 2 =/= 0 -> {ok, [?NOTDIR]};
+        {ok, Fd} -> put32(Ctx, OpenedP, Fd), {ok, [?SUCCESS]};
+        {error, noent} -> {ok, [?NOENT]}
+    end.
+
+strip_dots(<<"./", R/binary>>) -> strip_dots(R);
+strip_dots(<<"/", R/binary>>) -> strip_dots(R);
+strip_dots(P) -> P.
+
+%% Filetypes: 2 character device, 3 directory, 4 regular file.
+filestat(Ctx, Fd, BufP) ->
+    {Type, Size} = case Fd of
+                       F when F =< 2 -> {2, 0};
+                       3 -> {3, 0};
+                       _ -> case uk_vm:file_size(Fd) of
+                                {ok, S} -> {4, S};
+                                {error, badf} -> {badf, 0}
+                            end
+                   end,
+    case Type of
+        badf -> {ok, [?BADF]};
+        _ ->
+            ok = wasm:write_memory(Ctx, BufP, <<0:128, Type, 0:56, 1:64/little,
+                                                Size:64/little, 0:192>>),
+            {ok, [?SUCCESS]}
+    end.
+
+%%% ---------------------------------------------------------------- poll ---
+
+%% The kernel's idle wait. Ready now, or blocked until the earliest clock
+%% deadline or until console input wakes it, as the SDK's promise is.
+poll(_Ctx, _InP, _OutP, 0, _NEventsP) ->
+    {ok, [?INVAL]};
+poll(Ctx, InP, OutP, N, NEventsP) ->
+    irqs(Ctx),
+    {ok, Raw} = wasm:read_memory(Ctx, InP, 48 * N),
+    Subs = subscriptions(Raw),
+    Events = case ready(Subs) of
+                 [] -> wait(Subs), irqs(Ctx), ready(Subs);
+                 Now -> Now
+             end,
+    ok = wasm:write_memory(Ctx, OutP, << <<(event(E))/binary>> || E <- Events >>),
+    put32(Ctx, NEventsP, length(Events)),
+    {ok, [?SUCCESS]}.
+
+subscriptions(<<User:64/little, Tag, _:7/binary, Rest0:32/binary, More/binary>>) ->
+    Sub = case Tag of
+              ?EVENTTYPE_CLOCK ->
+                  <<Clock:32/little, _:32, Timeout:64/little, _:64, Flags:16/little, _/binary>> = Rest0,
+                  Deadline = case Flags band 1 of
+                                 1 -> Timeout;
+                                 0 -> clock_ns(Clock) + Timeout
+                             end,
+                  {clock, User, Clock, Deadline};
+              _ ->
+                  <<Fd:32/little, _/binary>> = Rest0,
+                  {fd, User, Tag, Fd}
+          end,
+    [Sub | subscriptions(More)];
+subscriptions(<<>>) ->
+    [].
+
+ready(Subs) ->
+    lists:filtermap(fun ready_one/1, Subs).
+
+ready_one({clock, User, Clock, Deadline}) ->
+    case clock_ns(Clock) >= Deadline of
+        true -> {true, {User, ?EVENTTYPE_CLOCK, ?SUCCESS, 0}};
+        false -> false
+    end;
+ready_one({fd, User, ?EVENTTYPE_FD_READ, 0}) ->
+    case uk_vm:stdin_queued() of
+        0 -> false;
+        Q -> {true, {User, ?EVENTTYPE_FD_READ, ?SUCCESS, Q}}
+    end;
+ready_one({fd, User, ?EVENTTYPE_FD_WRITE, Fd}) when Fd =:= 1; Fd =:= 2 ->
+    {true, {User, ?EVENTTYPE_FD_WRITE, ?SUCCESS, 0}};
+ready_one({fd, User, Type, _Fd}) ->
+    {true, {User, Type, ?BADF, 0}}.
+
+event({User, Type, Error, NBytes}) ->
+    <<User:64/little, Error:16/little, Type, 0:40, NBytes:64/little, 0:64>>.
+
+wait(Subs) ->
+    %% Each deadline is in its own clock, so what is left is measured there.
+    Left = [D - clock_ns(C) || {clock, _, C, D} <- Subs],
+    Timeout = case Left of
+                  [] -> 60000;
+                  _ -> max(0, lists:min(Left)) div 1000000
+              end,
+    case uk_vm:idle(self()) of
+        ready -> ok;
+        wait ->
+            receive
+                uk_wake -> ok
+            after Timeout ->
+                ok = uk_vm:unidle(self()),
+                receive uk_wake -> ok after 0 -> ok end
+            end
+    end.
+
+%%% ------------------------------------------------------------ switching ---
+
+%% `wasm_switch_to(prev, next, is_new, prev_dead)'. This task parks and the
+%% next one runs; when something switches back to this task, the call returns
+%% the task that did, as Linux's `switch_to' does.
+switch_to(_Ctx, [Prev, Next, IsNew, PrevDead]) ->
+    ok = wasm_instance:commit_inflight(),
+    ok = uk_vm:switch(Prev, Next, IsNew =/= 0, PrevDead =/= 0, self()),
+    case PrevDead of
+        0 ->
+            receive
+                {uk_resume, From} ->
+                    ok = wasm_instance:refresh_inflight(),
+                    {ok, [From]}
+            end;
+        _ ->
+            receive after infinity -> ok end
+    end.
+
+%%% -------------------------------------------------------------- helpers ---
+
+%% Pending interrupt bits go into the kernel's IRQ word from inside a host
+%% call of the running task: no other task runs wasm then.
+irqs(Ctx) ->
+    case uk_vm:take_irqs() of
+        0 -> ok;
+        Bits ->
+            Addr = maps:get(irq_addr, context()),
+            {ok, <<Old:32/little>>} = wasm:read_memory(Ctx, Addr, 4),
+            ok = wasm:write_memory(Ctx, Addr, <<(Old bor Bits):32/little>>)
+    end.
+
+clock_ns(0) -> os:system_time(nanosecond);
+clock_ns(_) -> erlang:monotonic_time(nanosecond) - maps:get(t0, context()).
+
+iovecs(Ctx, IovsP, N) ->
+    {ok, Raw} = wasm:read_memory(Ctx, IovsP, 8 * N),
+    [{P, L} || <<P:32/little, L:32/little>> <= Raw].
+
+gather(Ctx, IovsP, N) ->
+    iolist_to_binary([B || {P, L} <- iovecs(Ctx, IovsP, N), L > 0,
+                           {ok, B} <- [wasm:read_memory(Ctx, P, L)]]).
+
+scatter(_Ctx, [], _) -> ok;
+scatter(_Ctx, _, <<>>) -> ok;
+scatter(Ctx, [{P, L} | Iovs], Data) ->
+    N = min(L, byte_size(Data)),
+    <<Chunk:N/binary, Rest/binary>> = Data,
+    ok = wasm:write_memory(Ctx, P, Chunk),
+    scatter(Ctx, Iovs, Rest).
+
+put32(Ctx, P, V) -> ok = wasm:write_memory(Ctx, P, <<V:32/little>>).
+put64(Ctx, P, V) -> ok = wasm:write_memory(Ctx, P, <<V:64/little>>).
+
+console() -> maps:get(console, context()).
+context() -> persistent_term:get({uk_vm, context}).
+
+results(#module{types = Types}, T) ->
+    #subtype{body = #functype{results = Rs}} = lists:nth(T + 1, Types),
+    Rs.
+
+%% What each device answers when it is not there, as the SDK's host does.
+absent(<<"wasm_snapshot_point">>) -> -16;
+absent(<<"wasm_driver_net_init">>) -> -1;
+absent(<<"wasm_driver_virtio_init">>) -> 0;
+absent(<<"kw_host_jit_caps">>) -> 0;
+absent(<<"kw_host_jit_compile">>) -> -1;
+absent(<<"wasm_driver_block_reap">>) -> 0;
+absent(Name) ->
+    case binary:match(Name, [<<"_init">>, <<"block_info">>, <<"block_submit">>]) of
+        nomatch -> 0;
+        _ -> -19
+    end.

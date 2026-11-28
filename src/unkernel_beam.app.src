@@ -1,0 +1,9 @@
+{application, unkernel_beam, [
+    {description, "Boot unkernel, Linux compiled to WebAssembly, on erlang_wasm"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, crypto, wasm]},
+    {env, []},
+    {modules, []},
+    {licenses, ["Apache-2.0"]}
+]}.
