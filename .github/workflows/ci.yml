@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# erlang_wasm needs OTP 29.
+env:
+  OTP: '29'
+  REBAR3: '3.27'
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: ${{ env.OTP }}
+          rebar3-version: ${{ env.REBAR3 }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/rebar3
+            _build
+          key: ${{ runner.os }}-rebar3-${{ env.OTP }}-${{ hashFiles('rebar.lock') }}
+          restore-keys: ${{ runner.os }}-rebar3-${{ env.OTP }}-
+      - run: rebar3 compile
+      - run: rebar3 xref
+      - run: rebar3 dialyzer
+      # The vsock, kwtty and 9p suites play the guest themselves and need
+      # no kernel; the boot suite skips here and runs in the job below.
+      - run: rebar3 ct
+      - run: rebar3 ex_doc
+
+  # The real thing: boot the kernel and drive it through the API. About
+  # three minutes to boot on an M4 Pro, more on a hosted runner.
+  boot:
+    name: Boot the kernel
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: ${{ env.OTP }}
+          rebar3-version: ${{ env.REBAR3 }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/rebar3
+            _build
+          key: ${{ runner.os }}-rebar3-${{ env.OTP }}-${{ hashFiles('rebar.lock') }}
+          restore-keys: ${{ runner.os }}-rebar3-${{ env.OTP }}-
+      # The kernel version is pinned in the Makefile.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: priv/unkernel.wasm
+          key: unkernel-${{ hashFiles('Makefile') }}
+      - run: make fetch
+      - run: rebar3 ct --suite uk_boot_SUITE
+        env:
+          UNKERNEL_BOOT: '1'
+      - name: The guest's console
+        if: failure()
+        run: find _build/test/logs -name console.log -exec tail -n 200 {} \;

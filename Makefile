@@ -3,7 +3,7 @@
 # `dist/unkernel.wasm' is kept.
 UNKERNEL_VERSION = 0.2.0-261127-3b71fa5
 
-.PHONY: all fetch run tcp clean distclean
+.PHONY: all fetch run tcp shell test boot-test docs clean distclean
 
 all: priv/unkernel.wasm
 	rebar3 compile
@@ -25,6 +25,21 @@ run: all
 #   socat -,raw,echo=0 TCP:127.0.0.1:2323
 tcp: all
 	erl -noshell -pa _build/default/lib/*/ebin -s unkernel_beam main_tcp
+
+# An Erlang shell with everything loaded, to drive a machine by hand:
+#   {ok, Vm} = unkernel_beam:boot(#{}).
+shell: all
+	erl -pa _build/default/lib/*/ebin
+
+test:
+	rebar3 ct
+
+# Boots the kernel: a few minutes.
+boot-test: priv/unkernel.wasm
+	UNKERNEL_BOOT=1 rebar3 ct --suite uk_boot_SUITE
+
+docs:
+	rebar3 ex_doc
 
 clean:
 	rebar3 clean
