@@ -21,8 +21,12 @@ WebAssembly toolchain.
 
 ```sh
 make fetch    # downloads unkernel.wasm (11 MB) from npm, once
+make unit     # compiles the kernel's boot code ahead of time, once
 make run      # the console is this terminal; Ctrl-] quits
 ```
+
+`make unit` is optional and takes about two minutes and 10 GB of memory. With
+it the kernel boots on compiled code; without it, it boots interpreted.
 
 Or put the console on a TCP port and connect from any terminal:
 
@@ -96,6 +100,13 @@ interpreter, with the node using about 1.8 GB:
 | `connect/2` to a guest `nc -l`, one line each way | about 4 s |
 | `mount/3`, until the guest has mounted the directory | under 1 s |
 
+With the kernel's compiled code built by `make unit` and loaded before the
+kernel starts, the shell prompt comes in **7.3 s instead of 22.8 s**, measured
+on an Apple M5 Pro with OTP 29.1.3 and erlang_wasm 0.14.0, both boots with the
+same heap settings. The code covers the 2,604 functions a boot to the prompt
+runs (`priv/unkernel.hot`); a program that reaches others runs those
+interpreted.
+
 Expect a slower machine to take longer: on a GitHub-hosted runner
 (`ubuntu-latest`) the boot suite, which boots once and runs nine checks,
 takes 2 min 56 s, against 56 s on the M4 Pro.
@@ -119,9 +130,11 @@ generates, but it compiles a block only after the block has run 2^17 guest
 instructions, which takes close to a second here: a short shell loop gained
 nothing, and a long sort 1.45x.
 
-`compile => true` turns on erlang_wasm's compiled tier, and changes nothing
-measurable here: the tier compiles once enough calls into the module have
-returned (`compile_after`), and the kernel's entry calls never return.
+The compiled tier is on by default (`compile => true`), but on its own it
+compiles nothing here: it compiles once enough calls into the module have
+returned, and the kernel's calls never return. What it runs is the code
+`make unit` built ahead of time, which `boot/1` loads before the kernel
+starts.
 
 ## Test it
 
