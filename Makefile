@@ -3,7 +3,7 @@
 # `dist/unkernel.wasm' is kept.
 UNKERNEL_VERSION = 0.2.0-261127-3b71fa5
 
-.PHONY: all fetch run tcp shell test boot-test docs clean distclean
+.PHONY: all fetch unit run tcp shell test boot-test docs clean distclean
 
 all: priv/unkernel.wasm
 	rebar3 compile
@@ -16,6 +16,15 @@ priv/unkernel.wasm:
 	tar -xzf priv/.fetch/unkernel-$(UNKERNEL_VERSION).tgz -C priv/.fetch package/dist/unkernel.wasm
 	mv priv/.fetch/package/dist/unkernel.wasm $@
 	rm -rf priv/.fetch
+
+# The kernel's compiled code, built ahead of time from the functions a boot to
+# the prompt runs (`priv/unkernel.hot'), which `uk_vm' loads before `_start'.
+# About two minutes and 10 GB of memory; without it the kernel boots
+# interpreted.
+unit: all priv/unkernel.wasm.unit
+
+priv/unkernel.wasm.unit: priv/unkernel.wasm priv/unkernel.hot
+	escript _build/default/lib/wasm/scripts/wasm-units.escript _build/default/lib/unkernel_beam
 
 # Boots the kernel with its console on this terminal. Ctrl-] quits.
 run: all

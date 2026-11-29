@@ -4,3 +4,5 @@ priv/unkernel-*.tgz
 *.beam
 erl_crash.dump
 doc/
+priv/unkernel.wasm.unit
+_checkouts/
