@@ -126,7 +126,8 @@ stops. `Opts`:
 - `cmdline`: kernel arguments after the bundled ones;
 - `vsock`: `false` to leave the device out, and with it `exec`, `spawn`
   and `connect`;
-- `compile`: `true` for erlang_wasm's compiled tier.
+- `compile`: `false` to boot interpreted even when `make unit` has built
+  the kernel's compiled code; `true`, the default, runs it.
 """.
 -spec boot(boot_opts()) -> {ok, vm()} | {error, term()}.
 boot(Opts) ->

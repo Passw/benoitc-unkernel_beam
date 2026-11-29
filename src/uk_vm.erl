@@ -112,9 +112,19 @@ init(Opts) ->
     process_flag(trap_exit, true),
     Shared = atomics:new(2, [{signed, false}]),
     persistent_term:put({?MODULE, shared}, Shared),
-    Path = maps:get(module, Opts, filename:join(code:priv_dir(unkernel_beam), "unkernel.wasm")),
+    Default = filename:join(code:priv_dir(unkernel_beam), "unkernel.wasm"),
+    Path = maps:get(module, Opts, Default),
     {ok, Bin} = file:read_file(Path),
-    {ok, Mod} = wasm:compile(Bin),
+    %% Named by the hash of its bytes, which is what compiled code built ahead
+    %% of time (`make unit') is built for, so the kernel's tasks find it.
+    {ok, Mod} = wasm:compile(Bin, #{identity => {sha256, crypto:hash(sha256, Bin)}}),
+    %% Loaded before `_start', and held by this process, which lives as long as
+    %% the machine. Only for the kernel the unit was built from; a miss, such
+    %% as no unit file, boots interpreted.
+    Unit = case Path =:= Default of
+               true -> wasm:preload(Default ++ ".unit");
+               false -> {miss, other_module}
+           end,
     Initrd = custom(Mod, <<"unkernel.initrd">>),
     Cmdline = string:trim(<<(custom(Mod, <<"unkernel.cmdline">>))/binary, " ",
                             (maps:get(cmdline, Opts, <<>>))/binary>>),
@@ -123,7 +133,7 @@ init(Opts) ->
     T0 = erlang:monotonic_time(nanosecond),
     put(uk_t0, T0),
     Imports = uk_host:imports(Mod, #{args => [<<"vmlinux">>, Cmdline], t0 => T0}),
-    Tier = case maps:get(compile, Opts, false) of
+    Tier = case maps:get(compile, Opts, true) of
                true -> #{compile => true};
                false -> #{}
            end,
@@ -146,7 +156,7 @@ init(Opts) ->
                 undefined -> undefined;
                 _ -> {ok, P9} = uk_9p:start_link(Vsock), P9
             end,
-    uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd))),
+    uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd), Unit)),
     %% The terminal this node runs in, when it is one; 80 by 24 otherwise.
     {Cols, Rows} = case {io:columns(), io:rows()} of
                        {{ok, C}, {ok, R}} -> {C, R};
@@ -354,7 +364,7 @@ global(Inst, Name) ->
     {ok, [V]} = wasm:get_global(Inst, Name),
     V.
 
-banner(Inst, MiB, Cmdline, InitrdBytes) ->
+banner(Inst, MiB, Cmdline, InitrdBytes, Unit) ->
     Addr = global(Inst, <<"linux_banner">>),
     Banner = case wasm:read_memory(Inst, Addr, 160) of
                  {ok, B} -> hd(binary:split(B, <<0>>));
@@ -362,5 +372,9 @@ banner(Inst, MiB, Cmdline, InitrdBytes) ->
              end,
     iolist_to_binary(
       io_lib:format("[unkernel_beam] ~ts~n[unkernel_beam] ~b MiB, initrd ~b KiB, cmdline \"~ts\"~n"
-                    "[unkernel_beam] booting on erlang_wasm; Ctrl-] quits~n",
-                    [string:trim(Banner), MiB, InitrdBytes div 1024, Cmdline])).
+                    "[unkernel_beam] booting on erlang_wasm, ~ts; Ctrl-] quits~n",
+                    [string:trim(Banner), MiB, InitrdBytes div 1024, Cmdline,
+                     case Unit of
+                         ok -> "compiled";
+                         {miss, _} -> "interpreted"
+                     end])).

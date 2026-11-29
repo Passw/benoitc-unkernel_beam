@@ -3,7 +3,11 @@
     {vsn, "0.1.0"},
     {registered, []},
     {applications, [kernel, stdlib, crypto, wasm]},
-    {env, []},
+    %% The kernel's compiled code built ahead of time, by `make unit', and what
+    %% to build it from: the functions a boot to the prompt runs.
+    {env, [{wasm_modules, [#{file => "priv/unkernel.wasm",
+                             functions => "priv/unkernel.hot",
+                             quality => baseline}]}]},
     {modules, []},
     {licenses, ["Apache-2.0"]}
 ]}.
