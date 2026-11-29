@@ -25,7 +25,7 @@ make unit     # compiles the kernel's boot code ahead of time, once
 make run      # the console is this terminal; Ctrl-] quits
 ```
 
-`make unit` is optional and takes about five minutes and 14 GB of memory. With
+`make unit` is optional and takes about a minute and a half and 7 GB of memory. With
 it the kernel boots on compiled code; without it, it boots interpreted.
 
 Or put the console on a TCP port and connect from any terminal:
@@ -101,11 +101,11 @@ interpreter, with the node using about 1.8 GB:
 | `mount/3`, until the guest has mounted the directory | under 1 s |
 
 With the kernel's compiled code built by `make unit` and loaded before the
-kernel starts, the shell prompt comes in **4.9 s instead of 21.7 s**, measured
+kernel starts, the shell prompt comes in **3.4 s instead of 21.7 s**, measured
 on an Apple M5 Pro with OTP 29.1.3 and erlang_wasm 0.14.0, both boots with the
-same heap settings. The code covers the 2,604 functions a boot to the prompt
-runs (`priv/unkernel.hot`); a program that reaches others runs those
-interpreted.
+same heap settings. The code covers the 260 functions a boot to the prompt
+spends its time in (`priv/unkernel.hot`), nearly all of it in the kernel's
+aarch64 emulator; every other function runs interpreted.
 
 Expect a slower machine to take longer: on a GitHub-hosted runner
 (`ubuntu-latest`) the boot suite, which boots once and runs nine checks,
