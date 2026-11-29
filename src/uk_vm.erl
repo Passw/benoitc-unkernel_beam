@@ -114,17 +114,18 @@ init(Opts) ->
     persistent_term:put({?MODULE, shared}, Shared),
     Default = filename:join(code:priv_dir(unkernel_beam), "unkernel.wasm"),
     Path = maps:get(module, Opts, Default),
-    {ok, Bin} = file:read_file(Path),
-    %% Named by the hash of its bytes, which is what compiled code built ahead
-    %% of time (`make unit') is built for, so the kernel's tasks find it.
-    {ok, Mod} = wasm:compile(Bin, #{identity => {sha256, crypto:hash(sha256, Bin)}}),
-    %% Loaded before `_start', and held by this process, which lives as long as
-    %% the machine. Only for the kernel the unit was built from; a miss, such
+    %% The kernel's compiled code built ahead of time (`make unit') loads
+    %% while this process reads and instantiates the kernel, and `_start'
+    %% waits for it. Only for the kernel the unit was built from; a miss, such
     %% as no unit file, boots interpreted.
-    Unit = case Path =:= Default of
-               true -> wasm:preload(Default ++ ".unit");
-               false -> {miss, other_module}
-           end,
+    Preload = case Path =:= Default of
+                  true -> start_preload(Default ++ ".unit");
+                  false -> none
+              end,
+    {ok, Bin} = file:read_file(Path),
+    %% Named by the hash of its bytes, which is what the unit is built for, so
+    %% the kernel's tasks find it.
+    {ok, Mod} = wasm:compile(Bin, #{identity => {sha256, crypto:hash(sha256, Bin)}}),
     Initrd = custom(Mod, <<"unkernel.initrd">>),
     Cmdline = string:trim(<<(custom(Mod, <<"unkernel.cmdline">>))/binary, " ",
                             (maps:get(cmdline, Opts, <<>>))/binary>>),
@@ -139,6 +140,7 @@ init(Opts) ->
            end,
     {ok, Inst} = wasm:instantiate(Mod, Imports#{{<<"env">>, <<"memory">>} => Mem},
                                   maps:merge(limits(), Tier)),
+    Unit = await_preload(Preload),
     IrqAddr = global(Inst, <<"wasm_host_irqs">>),
     Owner = maps:get(owner, Opts),
     {ok, Console} = uk_console:start_link(maps:get(console, Opts, none),
@@ -349,6 +351,31 @@ or_bits(Sh, Bit) ->
     case atomics:compare_exchange(Sh, 2, Old, Old bor Bit) of
         ok -> ok;
         _ -> or_bits(Sh, Bit)
+    end.
+
+%% Loading the unit takes about 3 s, nearly all of it the emulator
+%% translating the code, and that step does not yield: any module load waits
+%% for all of it, as does a process queued behind it on its scheduler. So the
+%% modules the rest of init/1 calls are loaded first, and the load runs in a
+%% process of its own, which holds the unit for as long as this one lives.
+start_preload(File) ->
+    _ = code:ensure_modules_loaded(
+          [string, unicode_util |
+           lists:append([Ms || App <- [wasm, unkernel_beam],
+                               {ok, Ms} <- [application:get_key(App, modules)]])]),
+    Vm = self(),
+    spawn_monitor(fun() ->
+                          Down = monitor(process, Vm),
+                          Vm ! {self(), preloaded, wasm:preload(File)},
+                          receive {'DOWN', Down, process, Vm, _} -> ok end
+                  end).
+
+await_preload(none) ->
+    {miss, other_module};
+await_preload({Pid, Ref}) ->
+    receive
+        {Pid, preloaded, Unit} -> demonitor(Ref, [flush]), Unit;
+        {'DOWN', Ref, process, Pid, _} -> {miss, preload_died}
     end.
 
 limits() ->
