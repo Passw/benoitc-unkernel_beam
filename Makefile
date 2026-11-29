@@ -18,9 +18,9 @@ priv/unkernel.wasm:
 	rm -rf priv/.fetch
 
 # The kernel's compiled code, built ahead of time from the functions a boot to
-# the prompt runs (`priv/unkernel.hot'), which `uk_vm' loads before `_start'.
-# About two minutes and 10 GB of memory; without it the kernel boots
-# interpreted.
+# the prompt spends its time in (`priv/unkernel.hot'), which `uk_vm' loads
+# while it starts the kernel. About a minute and a half and 7 GB of memory;
+# without it the kernel boots interpreted.
 unit: all priv/unkernel.wasm.unit
 
 priv/unkernel.wasm.unit: priv/unkernel.wasm priv/unkernel.hot

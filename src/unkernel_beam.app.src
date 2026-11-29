@@ -4,10 +4,12 @@
     {registered, []},
     {applications, [kernel, stdlib, crypto, wasm]},
     %% The kernel's compiled code built ahead of time, by `make unit', and what
-    %% to build it from: the functions a boot to the prompt runs.
+    %% to build it from: the functions a boot to the prompt spends its time
+    %% in. At `full' the build takes longer and the code runs faster, which a
+    %% build made once can afford.
     {env, [{wasm_modules, [#{file => "priv/unkernel.wasm",
                              functions => "priv/unkernel.hot",
-                             quality => baseline}]}]},
+                             quality => full}]}]},
     {modules, []},
     {licenses, ["Apache-2.0"]}
 ]}.
