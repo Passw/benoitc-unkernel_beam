@@ -74,6 +74,7 @@ ok = unkernel_beam:stop(Vm).
   `/dev/wdc` and so on, and the data disk last. The kernel finds its disks
   once, at boot.
 - `apk add` and `apt-get` need a network: boot with `net => true`
-  ([Use the network](network.md)).
+  ([Use the network](network.md)). [Use Alpine](alpine.md) goes through
+  Alpine's packages.
 - The distro images go with the kernel: `make` fetches them again when
   `UNKERNEL_VERSION` changes.

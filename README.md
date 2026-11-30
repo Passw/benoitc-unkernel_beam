@@ -92,6 +92,8 @@ The guides go through each one:
   9p.
 - [Boot a distro](docs/distros.md): Alpine or Debian, and a data disk that
   keeps their changes.
+- [Use Alpine](docs/alpine.md): its programs, `apk` packages that last
+  from one boot to the next, and host files.
 - [Use the network](docs/network.md): DHCP, DNS, TCP and UDP through the
   node's sockets.
 - [How it works](docs/how-it-works.md): the host, module by module.
