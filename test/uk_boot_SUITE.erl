@@ -1,7 +1,8 @@
 -module(uk_boot_SUITE).
 -moduledoc """
 The whole machine: boot the kernel once and drive it through the public
-API, as a user would.
+API, as a user would. The machine has a network whose gateway is the
+host's loopback, which the network cases reach without leaving the host.
 
 A boot takes about 40 seconds on the interpreter, so this suite runs
 only when `UNKERNEL_BOOT=1` is set and `priv/unkernel.wasm` is there
@@ -14,7 +15,9 @@ only when `UNKERNEL_BOOT=1` is set and `priv/unkernel.wasm` is there
 -export([exec_runs_a_program/1, exec_feeds_input/1, exec_reports_exit_and_stderr/1,
          spawn_a_shell_on_a_pty/1, guest_connects_to_a_vsock_listener/1,
          connect_reaches_a_guest_tcp_port/1, mount_shares_a_directory/1,
-         read_only_mount_refuses_writes/1, console_round_trip/1]).
+         read_only_mount_refuses_writes/1, console_round_trip/1,
+         net_is_configured_by_dhcp/1, net_reaches_a_host_server/1,
+         net_resolves_names/1]).
 
 suite() -> [{timetrap, {minutes, 30}}].
 
@@ -22,7 +25,8 @@ all() ->
     [exec_runs_a_program, exec_feeds_input, exec_reports_exit_and_stderr,
      spawn_a_shell_on_a_pty, guest_connects_to_a_vsock_listener,
      connect_reaches_a_guest_tcp_port, mount_shares_a_directory,
-     read_only_mount_refuses_writes, console_round_trip].
+     read_only_mount_refuses_writes, console_round_trip,
+     net_is_configured_by_dhcp, net_reaches_a_host_server, net_resolves_names].
 
 init_per_suite(Config) ->
     Kernel = filename:join(code:priv_dir(unkernel_beam), "unkernel.wasm"),
@@ -31,7 +35,8 @@ init_per_suite(Config) ->
             Log = filename:join(?config(priv_dir, Config), "console.log"),
             Writer = spawn(fun() -> {ok, F} = file:open(Log, [write, raw, binary]),
                                     console_log(F) end),
-            {ok, Vm} = unkernel_beam:boot(#{output => Writer}),
+            {ok, Vm} = unkernel_beam:boot(#{output => Writer,
+                                            net => #{host_loopback => true}}),
             unlink(Vm),
             ct:pal("console: ~s", [Log]),
             %% The first program waits for the base system to boot.
@@ -94,6 +99,40 @@ connect_reaches_a_guest_tcp_port(Config) ->
     <<"hello-tcp\n">> = receive {vsock, C, D} -> D after 60000 -> ct:fail(no_data) end,
     ok = uk_vsock:close(C),
     {{exit, 0}, <<"from-erlang\n">>} = pipe_output(Srv, <<>>).
+
+net_is_configured_by_dhcp(Config) ->
+    {ok, #{stdout := Out, exit_code := 0}} =
+        unkernel_beam:exec(vm(Config), "sh", ["-c", "ip -4 addr show eth0; ip route; cat /etc/resolv.conf"]),
+    [{match, _} = re:run(Out, P) || P <- [<<"inet 10\\.0\\.2\\.15/24">>,
+                                         <<"default via 10\\.0\\.2\\.2">>,
+                                         <<"nameserver 10\\.0\\.2\\.3">>]].
+
+%% The gateway is the host's loopback: a server the test runs there answers
+%% wget in the guest, with 128 KiB, more than the guest's first window.
+net_reaches_a_host_server(Config) ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {ip, loopback}]),
+    {ok, Port} = inet:port(L),
+    Body = binary:copy(<<"0123456789abcdef">>, 8192),
+    Server = spawn_link(fun() ->
+        {ok, S} = gen_tcp:accept(L),
+        {ok, _Request} = gen_tcp:recv(S, 0, 60000),
+        ok = gen_tcp:send(S, [<<"HTTP/1.0 200 OK\r\nContent-Length: ">>,
+                              integer_to_list(byte_size(Body)), <<"\r\n\r\n">>, Body]),
+        ok = gen_tcp:close(S)
+    end),
+    Url = "http://10.0.2.2:" ++ integer_to_list(Port) ++ "/",
+    {ok, #{stdout := Sum, exit_code := 0}} =
+        unkernel_beam:exec(vm(Config), "sh", ["-c", "wget -q -O /tmp/body " ++ Url ++
+                                                    " && md5sum /tmp/body"]),
+    Want = binary:encode_hex(erlang:md5(Body), lowercase),
+    {match, _} = re:run(Sum, Want),
+    unlink(Server).
+
+%% Names resolve through the host's resolver.
+net_resolves_names(Config) ->
+    {ok, #{stdout := Out, exit_code := 0}} =
+        unkernel_beam:exec(vm(Config), "nslookup", ["localhost"]),
+    {match, _} = re:run(Out, <<"127\\.0\\.0\\.1">>).
 
 mount_shares_a_directory(Config) ->
     Vm = vm(Config),

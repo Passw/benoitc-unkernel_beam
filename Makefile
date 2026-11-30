@@ -48,11 +48,12 @@ priv/%.erofs: priv/unkernel.version
 	escript scripts/fetch-distro.escript $(UNKERNEL_VERSION) $*
 
 # Boots the kernel with its console on this terminal. Ctrl-] quits.
-# DISTRO=alpine or debian boots that distro instead of the base shell, and
-# DATA=PATH keeps its changes on a data disk there.
+# DISTRO=alpine or debian boots that distro instead of the base shell,
+# DATA=PATH keeps its changes on a data disk there, and NET=1 gives the
+# guest a network.
 run: all $(if $(DISTRO),priv/$(DISTRO).erofs)
 	erl -noshell -pa _build/default/lib/*/ebin -s unkernel_beam main \
-	    $(if $(DISTRO),distro=$(DISTRO)) $(if $(DATA),data=$(DATA))
+	    $(if $(DISTRO),distro=$(DISTRO)) $(if $(DATA),data=$(DATA)) $(if $(NET),net)
 
 # The same, with the console on a TCP port instead:
 #   socat -,raw,echo=0 TCP:127.0.0.1:2323
