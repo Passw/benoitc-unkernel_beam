@@ -20,10 +20,13 @@ priv/unkernel.wasm:
 # The kernel's compiled code, built ahead of time from the functions a boot to
 # the prompt spends its time in (`priv/unkernel.hot'), which `uk_vm' loads
 # while it starts the kernel. About a minute and a half and 7 GB of memory;
-# without it the kernel boots interpreted.
+# without it the kernel boots interpreted. A unit fits one erlang_wasm
+# release, so the script runs again when `rebar.lock' changes and builds the
+# unit again if it was made for another release: the new release would refuse
+# the old one at boot and the kernel would boot interpreted, without an error.
 unit: all priv/unkernel.wasm.unit
 
-priv/unkernel.wasm.unit: priv/unkernel.wasm priv/unkernel.hot
+priv/unkernel.wasm.unit: priv/unkernel.wasm priv/unkernel.hot rebar.lock
 	escript _build/default/lib/wasm/scripts/wasm-units.escript _build/default/lib/unkernel_beam
 
 # Boots the kernel with its console on this terminal. Ctrl-] quits.
