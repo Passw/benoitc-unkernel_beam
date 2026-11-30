@@ -30,19 +30,25 @@ One machine runs per node: the process is registered as `uk_vm`.
          take_irqs/0, open/1, read_file/2, close/1, file_size/1,
          halt/1, stderr/1, info/0]).
 -export([vsock_init/2, vsock_rx_len/0, vsock_recv/0, vsock_deliver/2]).
+-export([net_rx_len/0, net_recv/0, net_deliver/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -include_lib("wasm/include/wasm.hrl").
 
 %% Bits of the kernel's IRQ word, as the JavaScript host sets them.
 -define(IRQ_CONSOLE, 2).
+-define(IRQ_NET, (1 bsl 2)).
 -define(IRQ_VSOCK, (1 bsl 6)).
 -define(ENODEV, -19).
 
 -record(st, {inst, irq_addr, input = <<>>, waiter, files = #{}, next_fd = 4,
              initrd = <<>>, tasks = #{}, task_pids = #{}, cols = 80, rows = 24,
              console, owner, stderr = <<>>, t0, shared,
-             vsock, vsock_rx = queue:new(), ninep, block}).
+             vsock, vsock_rx = queue:new(), ninep, block,
+             net, net_rx = queue:new()}).
+
+%% The guest's MAC, the SDK's.
+-define(MAC, <<16#52, 16#54, 0, 16#12, 16#34, 16#56>>).
 
 %%% ------------------------------------------------------------------ api ---
 
@@ -53,8 +59,8 @@ Boot a machine. `Opts`: `console`, `uk_console`'s mode (`none` unless set);
 guest memory, 512 with a distro and 128 without unless set; `cmdline`,
 extra kernel arguments after the bundled ones; `vsock`, `false` to leave the
 device out; `compile`, `true` to let erlang_wasm's compiled tier translate
-the hottest functions to BEAM code; `distro`, `disks` and `data`, the disks
-(`unkernel_beam:boot/1`).
+the hottest functions to BEAM code; `distro`, `disks` and `data`, the disks,
+and `net`, the network (`unkernel_beam:boot/1`).
 """.
 start_link(Opts) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, [{timeout, infinity}]).
@@ -100,6 +106,14 @@ vsock_recv() -> gen_server:call(?MODULE, vsock_recv, infinity).
 
 -doc "Queue a packet for the guest and raise the vsock interrupt.".
 vsock_deliver(Vm, Packet) -> gen_server:cast(Vm, {vsock_deliver, Packet}).
+
+%% The network device: the guest reads the frames the stack queued for it,
+%% one at a time.
+net_rx_len() -> gen_server:call(?MODULE, net_rx_len, infinity).
+net_recv() -> gen_server:call(?MODULE, net_recv, infinity).
+
+-doc "Queue a frame for the guest and raise the network interrupt.".
+net_deliver(Vm, Frame) -> gen_server:cast(Vm, {net_deliver, Frame}).
 
 %% Read without a message: the shared counters, which a task asks on every
 %% clock read.
@@ -173,6 +187,15 @@ start(Opts) ->
                 undefined -> undefined;
                 _ -> {ok, P9} = uk_9p:start_link(Vsock), P9
             end,
+    Net = case maps:get(net, Opts, false) of
+              false ->
+                  undefined;
+              NetOpts ->
+                  NO = maps:merge(case NetOpts of true -> #{}; #{} -> NetOpts end,
+                                  #{mac => ?MAC}),
+                  {ok, N} = uk_net:start_link(fun(F) -> net_deliver(Vm, F) end, NO),
+                  N
+          end,
     uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd), Unit, Disks)),
     %% The terminal this node runs in, when it is one; 80 by 24 otherwise.
     {Cols, Rows} = case {io:columns(), io:rows()} of
@@ -182,10 +205,12 @@ start(Opts) ->
     St = #st{inst = Inst, irq_addr = IrqAddr, initrd = Initrd,
              console = Console, owner = Owner, t0 = T0,
              shared = Shared, cols = Cols, rows = Rows, vsock = Vsock,
-             ninep = Ninep, block = case Disks of {B, _} -> B; none -> undefined end},
+             ninep = Ninep, block = case Disks of {B, _} -> B; none -> undefined end,
+             net = Net},
     persistent_term:put({?MODULE, context}, #{inst => Inst, irq_addr => IrqAddr,
                                                console => Console, t0 => T0,
-                                               vsock => Vsock, disks => Disks}),
+                                               vsock => Vsock, disks => Disks,
+                                               net => Net, mac => ?MAC}),
     {_, St1} = spawn_task(St, <<"_start">>, []),
     {ok, St1}.
 
@@ -261,6 +286,16 @@ handle_call(vsock_recv, _From, #st{vsock_rx = Q} = St) ->
         {{value, P}, Q1} -> {reply, P, St#st{vsock_rx = Q1}};
         {empty, _} -> {reply, none, St}
     end;
+handle_call(net_rx_len, _From, #st{net_rx = Q} = St) ->
+    case queue:peek(Q) of
+        {value, F} -> {reply, byte_size(F), St};
+        empty -> {reply, 0, St}
+    end;
+handle_call(net_recv, _From, #st{net_rx = Q} = St) ->
+    case queue:out(Q) of
+        {{value, F}, Q1} -> {reply, F, St#st{net_rx = Q1}};
+        {empty, _} -> {reply, none, St}
+    end;
 handle_call(console, _From, St) ->
     {reply, St#st.console, St};
 handle_call(vsock, _From, St) ->
@@ -280,6 +315,9 @@ handle_cast({input, Bytes}, #st{input = In, shared = Sh} = St) ->
 handle_cast({vsock_deliver, Packet}, #st{vsock_rx = Q} = St) ->
     raise(?IRQ_VSOCK, St),
     {noreply, wake(St#st{vsock_rx = queue:in(Packet, Q)})};
+handle_cast({net_deliver, Frame}, #st{net_rx = Q} = St) ->
+    raise(?IRQ_NET, St),
+    {noreply, wake(St#st{net_rx = queue:in(Frame, Q)})};
 handle_cast({size, Cols, Rows}, St) ->
     raise(?IRQ_CONSOLE, St),
     {noreply, wake(St#st{cols = Cols, rows = Rows})};
@@ -313,9 +351,9 @@ handle_info(_Msg, St) ->
 %% The tasks are linked to this process but do not stop with it on their
 %% own: a stop is normal, and a parked task waits for a message forever.
 terminate(_Why, #st{task_pids = Ps, console = Console, vsock = Vsock, ninep = P9,
-                    block = Block}) ->
+                    block = Block, net = Net}) ->
     _ = [exit(P, kill) || P <- maps:keys(Ps)],
-    _ = [exit(P, kill) || P <- [P9, Console, Vsock, Block], is_pid(P)],
+    _ = [exit(P, kill) || P <- [P9, Console, Vsock, Block, Net], is_pid(P)],
     _ = persistent_term:erase({?MODULE, context}),
     _ = persistent_term:erase({?MODULE, shared}),
     ok.

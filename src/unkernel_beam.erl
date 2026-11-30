@@ -28,6 +28,7 @@ it from Erlang the way the JavaScript SDK does from JavaScript.
 | `vm.vsock.listen`, `vm.vsock.connect` | `vsock_listen/2`, `vsock_connect/2,3` |
 | `vm.mount(path, nodeFs(dir))` | `mount/3,4`, `unmount/2` |
 | `createKernel({ distro, disks })` | `boot/1` with `distro`, `disks`, `data` |
+| `createKernel({ net: directBackend() })` | `boot/1` with `net` |
 
 Programs run through the guest's terminal server, kwtty, which the base
 system starts on vsock once it has booted; `exec/4` and the others wait for
@@ -58,7 +59,8 @@ it, five minutes unless you pass `timeout`. One machine runs per node.
                        disks => [file:filename_all()
                                  | #{path := file:filename_all(),
                                      read_only => boolean()}],
-                       data => file:filename_all()}.
+                       data => file:filename_all(),
+                       net => boolean() | #{host_loopback => boolean()}}.
 
 -doc "What `exec/4` takes.".
 -type exec_opts() :: #{input => iodata(),
@@ -93,7 +95,7 @@ main() -> main([]).
 
 -doc """
 `main/0` with `boot/1` options from the command line, as `-s` passes them:
-`distro=alpine`, `data=PATH`.
+`distro=alpine`, `data=PATH`, `net`.
 """.
 -spec main([atom()]) -> no_return().
 main(Args) -> halt_with(start(maps:merge(#{console => stdio}, cli_opts(Args)))).
@@ -132,6 +134,7 @@ cli_opt(["distro", Name]) ->
                  Path -> Path
              end};
 cli_opt(["data", Path]) -> {data, Path};
+cli_opt(["net"]) -> {net, true};
 cli_opt(Other) -> error({bad_argument, lists:join("=", Other)}).
 
 halt_with(Result) ->
@@ -159,7 +162,10 @@ stops. `Opts`:
   `memory_mib` says otherwise;
 - `disks`: more disks, each a path or `#{path, read_only}`;
 - `data`: the path of the data disk, which keeps the distro's changes
-  between boots; made from the kernel's template when it does not exist.
+  between boots; made from the kernel's template when it does not exist;
+- `net`: `true` to give the guest a network, which reaches what this node
+  reaches; `#{host_loopback => true}` also makes the gateway, `10.0.2.2`,
+  the host's `127.0.0.1`. Off unless set.
 """.
 -spec boot(boot_opts()) -> {ok, vm()} | {error, term()}.
 boot(Opts) ->

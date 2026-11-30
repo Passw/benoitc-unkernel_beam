@@ -90,6 +90,40 @@ host(<<"unkernel">>, <<"wasm_driver_vsock_recv">>, _, _) ->
                 {ok, [byte_size(Pkt)]}
         end
     end;
+host(<<"unkernel">>, <<"wasm_driver_net_init">>, _, _) ->
+    %% The MAC the guest's device takes, or no device.
+    fun(Ctx, [MacP]) ->
+        case maps:get(net, context(), undefined) of
+            undefined ->
+                {ok, [-1]};
+            _ ->
+                ok = wasm:write_memory(Ctx, MacP, maps:get(mac, context())),
+                {ok, [0]}
+        end
+    end;
+host(<<"unkernel">>, <<"wasm_driver_net_send">>, _, _) ->
+    %% One Ethernet frame. The stack takes it without an answer: this runs
+    %% inside the kernel with its bottom halves off.
+    fun(Ctx, [BufP, Len]) ->
+        {ok, Frame} = wasm:read_memory(Ctx, BufP, Len),
+        uk_net:frame(maps:get(net, context()), Frame),
+        {ok, [Len]}
+    end;
+host(<<"unkernel">>, <<"wasm_driver_net_rx_len">>, _, _) ->
+    fun(_Ctx, []) -> {ok, [uk_vm:net_rx_len()]} end;
+host(<<"unkernel">>, <<"wasm_driver_net_recv">>, _, _) ->
+    %% The whole frame's length, also when only `Max' bytes of it fit.
+    fun(Ctx, [BufP, Max]) ->
+        case uk_vm:net_recv() of
+            none ->
+                {ok, [0]};
+            Frame ->
+                N = min(Max, byte_size(Frame)),
+                _ = BufP =/= 0 andalso N > 0 andalso
+                    wasm:write_memory(Ctx, BufP, binary:part(Frame, 0, N)),
+                {ok, [byte_size(Frame)]}
+        end
+    end;
 host(<<"unkernel">>, <<"wasm_driver_block_info">>, _, _) ->
     fun(Ctx, [Dev, InfoP]) -> {ok, [block_info(Ctx, u32(Dev), InfoP)]} end;
 host(<<"unkernel">>, <<"wasm_driver_block_submit">>, _, _) ->
@@ -428,7 +462,6 @@ results(#module{types = Types}, T) ->
 
 %% What each device answers when it is not there, as the SDK's host does.
 absent(<<"wasm_snapshot_point">>) -> -16;
-absent(<<"wasm_driver_net_init">>) -> -1;
 absent(<<"wasm_driver_virtio_init">>) -> 0;
 absent(<<"kw_host_jit_caps">>) -> 0;
 absent(<<"kw_host_jit_compile">>) -> -1;
