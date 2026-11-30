@@ -25,8 +25,8 @@ make unit     # compiles the kernel's boot code ahead of time, once
 make run      # the console is this terminal; Ctrl-] quits
 ```
 
-`make unit` is optional and takes about a minute and a half and 7 GB of memory. With
-it the kernel boots on compiled code; without it, it boots interpreted. Run it
+`make unit` is optional and takes a few minutes and 6 GB of memory. With it
+the kernel boots on compiled code; without it, it boots interpreted. Run it
 again after you upgrade erlang_wasm: a unit fits one release, and the kernel
 boots interpreted on a unit made for another.
 
@@ -109,9 +109,13 @@ on an Apple M5 Pro with OTP 29.1.3 and erlang_wasm 0.14.0, both boots with the
 same heap settings. erlang_wasm 0.15 holds the kernel's memory in one array,
 which brought the compiled boot to about 2.8 s in erlang_wasm's own
 measurement on the same machine (its `test/audit/PERF.md`, "A memory that
-cannot grow is one array"). The code covers the 260 functions a boot to the
-prompt spends its time in (`priv/unkernel.hot`), nearly all of it in the
-kernel's aarch64 emulator; every other function runs interpreted.
+cannot grow is one array"). Those figures are for the kernel of unkernel
+0.2.0. The kernel of 0.3.0 boots in about the same time: a median of 4.5 s
+against 4.4 s, in interleaved boots on an Apple M4 Pro at a load of about 11.
+The code covers the 329 functions a boot to the prompt spends its time in
+(`priv/unkernel.hot`), nearly all of it in the kernel's aarch64 emulator;
+every other function runs interpreted. `make hot` finds them again, by
+profiling boots, when the kernel changes.
 
 Expect a slower machine to take longer: on a GitHub-hosted runner
 (`ubuntu-latest`) the boot suite, which boots once and runs nine checks,
