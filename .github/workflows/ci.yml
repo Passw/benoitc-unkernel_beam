@@ -56,10 +56,13 @@ jobs:
             _build
           key: ${{ runner.os }}-rebar3-${{ env.OTP }}-${{ hashFiles('rebar.lock') }}
           restore-keys: ${{ runner.os }}-rebar3-${{ env.OTP }}-
-      # The kernel version is pinned in the Makefile.
+      # The kernel version is pinned in the Makefile. Its stamp is cached with
+      # it, or `make fetch' would fetch the kernel again on every run.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: priv/unkernel.wasm
+          path: |
+            priv/unkernel.wasm
+            priv/unkernel.version
           key: unkernel-${{ hashFiles('Makefile') }}
       - run: make fetch
       - run: rebar3 ct --suite uk_boot_SUITE

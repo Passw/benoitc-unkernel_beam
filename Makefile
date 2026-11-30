@@ -1,26 +1,31 @@
 # The kernel is GPL-2.0 and somebody else's build, so it is fetched, not
 # committed. This is the npm package the unkernel CLI ships; only its
 # `dist/unkernel.wasm' is kept.
-UNKERNEL_VERSION = 0.2.0-261127-3b71fa5
+UNKERNEL_VERSION = 0.3.0-261130-3ef745b
 
-.PHONY: all fetch unit run tcp shell test boot-test docs clean distclean
+.PHONY: all fetch unit hot run tcp shell test boot-test docs clean distclean FORCE
 
 all: priv/unkernel.wasm
 	rebar3 compile
 
 fetch: priv/unkernel.wasm
 
-priv/unkernel.wasm:
+# Fetched again when UNKERNEL_VERSION changes: the stamp is rewritten only
+# then, and a kernel older than its stamp is replaced.
+priv/unkernel.wasm: priv/unkernel.version
 	mkdir -p priv/.fetch
 	cd priv/.fetch && npm pack unkernel@$(UNKERNEL_VERSION) --silent >/dev/null
 	tar -xzf priv/.fetch/unkernel-$(UNKERNEL_VERSION).tgz -C priv/.fetch package/dist/unkernel.wasm
 	mv priv/.fetch/package/dist/unkernel.wasm $@
 	rm -rf priv/.fetch
 
+priv/unkernel.version: FORCE
+	@echo '$(UNKERNEL_VERSION)' | cmp -s - $@ || echo '$(UNKERNEL_VERSION)' > $@
+
 # The kernel's compiled code, built ahead of time from the functions a boot to
 # the prompt spends its time in (`priv/unkernel.hot'), which `uk_vm' loads
-# while it starts the kernel. About a minute and a half and 7 GB of memory;
-# without it the kernel boots interpreted. A unit fits one erlang_wasm
+# while it starts the kernel. A few minutes and 6 GB of memory; without it
+# the kernel boots interpreted. A unit fits one erlang_wasm
 # release, so the script runs again when `rebar.lock' changes and builds the
 # unit again if it was made for another release: the new release would refuse
 # the old one at boot and the kernel would boot interpreted, without an error.
@@ -28,6 +33,12 @@ unit: all priv/unkernel.wasm.unit
 
 priv/unkernel.wasm.unit: priv/unkernel.wasm priv/unkernel.hot rebar.lock
 	escript _build/default/lib/wasm/scripts/wasm-units.escript _build/default/lib/unkernel_beam
+
+# Writes `priv/unkernel.hot' again from boots of this kernel, about seven
+# minutes. A function index belongs to one kernel build, so run it when
+# UNKERNEL_VERSION changes and commit the list with the new version.
+hot: all
+	escript scripts/hot-functions.escript
 
 # Boots the kernel with its console on this terminal. Ctrl-] quits.
 run: all
@@ -57,4 +68,4 @@ clean:
 	rebar3 clean
 
 distclean: clean
-	rm -f priv/unkernel.wasm
+	rm -f priv/unkernel.wasm priv/unkernel.version
