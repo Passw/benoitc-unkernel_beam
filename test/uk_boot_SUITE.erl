@@ -17,7 +17,7 @@ only when `UNKERNEL_BOOT=1` is set and `priv/unkernel.wasm` is there
          connect_reaches_a_guest_tcp_port/1, mount_shares_a_directory/1,
          read_only_mount_refuses_writes/1, console_round_trip/1,
          net_is_configured_by_dhcp/1, net_reaches_a_host_server/1,
-         net_resolves_names/1]).
+         net_resolves_names/1, park_cycles_keep_one_process_a_task/1]).
 
 suite() -> [{timetrap, {minutes, 30}}].
 
@@ -26,7 +26,8 @@ all() ->
      spawn_a_shell_on_a_pty, guest_connects_to_a_vsock_listener,
      connect_reaches_a_guest_tcp_port, mount_shares_a_directory,
      read_only_mount_refuses_writes, console_round_trip,
-     net_is_configured_by_dhcp, net_reaches_a_host_server, net_resolves_names].
+     net_is_configured_by_dhcp, net_reaches_a_host_server, net_resolves_names,
+     park_cycles_keep_one_process_a_task].
 
 init_per_suite(Config) ->
     Kernel = filename:join(code:priv_dir(unkernel_beam), "unkernel.wasm"),
@@ -168,6 +169,22 @@ console_round_trip(Config) ->
     ok = unkernel_beam:write(Vm, <<"echo console-$((40+2))\n">>),
     ok = wait_for(<<"console-42\r\n">>, <<>>),
     ok = unkernel_beam:unsubscribe(Vm).
+
+%% A park cycle resumes every task on a fresh stack: each one's old
+%% process must go, or every cycle leaves the machine's tasks behind.
+park_cycles_keep_one_process_a_task(Config) ->
+    Vm = vm(Config),
+    #{tasks := Before} = uk_vm:info(),
+    Cycle = "echo 1 > /proc/kwpark; sleep 1; cat /proc/kwpark",
+    [begin
+         {ok, #{stdout := Out, exit_code := 0}} =
+             unkernel_beam:exec(Vm, "sh", ["-c", Cycle], #{user => 0}),
+         {match, _} = re:run(Out, <<"result 0 ">>)
+     end || _ <- [1, 2, 3]],
+    #{tasks := After} = uk_vm:info(),
+    ct:log("tasks before ~b, after three cycles ~b", [Before, After]),
+    true = After =< Before + 3,
+    {ok, #{exit_code := 0}} = unkernel_beam:exec(Vm, "true", []).
 
 %%% ------------------------------------------------------------- helpers ---
 
