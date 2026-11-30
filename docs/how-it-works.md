@@ -76,7 +76,9 @@ then sends a request here for every file operation under `PATH`.
 Each request walks its path from the shared directory one name at a time
 and checks that no directory on the way is a symbolic link. That keeps the
 guest inside the shared directory, even if it swaps a directory it already
-walked for a link to `/`.
+walked for a link to `/`. A request that changes a mode, a size or times
+also checks the file's own name, since the host calls behind them follow
+a link there, and a size goes through the open file when there is one.
 
 ## The initrd and command line
 

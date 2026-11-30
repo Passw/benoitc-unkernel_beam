@@ -6,16 +6,20 @@ and reads the replies, on a scratch directory.
 """.
 
 -include_lib("common_test/include/ct.hrl").
+-include_lib("kernel/include/file.hrl").
 
 -export([all/0, init_per_testcase/2, end_per_testcase/2]).
 -export([attach_walk_getattr/1, create_write_read/1, readdir_lists_names/1,
          guest_link_is_not_followed/1, swapped_directory_is_not_followed/1,
-         read_only_refuses_changes/1, attach_rules/1, rename_and_unlink/1]).
+         read_only_refuses_changes/1, attach_rules/1, rename_and_unlink/1,
+         setattr_does_not_follow_a_link/1, truncate_uses_the_open_file/1,
+         swapped_directory_is_not_listed/1]).
 
 -define(Rlerror, 7).
 -define(Tlopen, 12).
 -define(Tlcreate, 14).
 -define(Tsymlink, 16).
+-define(Tsetattr, 26).
 -define(Tgetattr, 24).
 -define(Treaddir, 40).
 -define(Tmkdir, 72).
@@ -31,12 +35,16 @@ and reads the replies, on a scratch directory.
 -define(ENOENT, 2).
 -define(EBUSY, 16).
 -define(ENOTDIR, 20).
+-define(EINVAL, 22).
 -define(EROFS, 30).
+-define(EOPNOTSUPP, 95).
 
 all() ->
     [attach_walk_getattr, create_write_read, readdir_lists_names,
      guest_link_is_not_followed, swapped_directory_is_not_followed,
-     read_only_refuses_changes, attach_rules, rename_and_unlink].
+     read_only_refuses_changes, attach_rules, rename_and_unlink,
+     setattr_does_not_follow_a_link, truncate_uses_the_open_file,
+     swapped_directory_is_not_listed].
 
 init_per_testcase(_, Config) ->
     Root = filename:join(?config(priv_dir, Config), integer_to_list(erlang:unique_integer([positive]))),
@@ -151,9 +159,68 @@ rename_and_unlink(Config) ->
     {ok, <<>>} = rpc(C, ?Tunlinkat, [<<1:32/little>>, str(<<"b">>), <<0:32>>]),
     {ok, []} = file:list_dir(share(Config)).
 
+%% A link the guest makes to a host file outside the share: a mode, a size
+%% or times given to the link must not reach that file.
+setattr_does_not_follow_a_link(Config) ->
+    Outside = outside_file(Config),
+    {ok, #file_info{mtime = MTime}} = file:read_file_info(Outside, [{time, posix}]),
+    C = mount(Config, false),
+    {ok, _} = walk(C, 0, 1, []),
+    {ok, _} = rpc(C, ?Tsymlink, [<<1:32/little>>, str(<<"esc">>),
+                                 str(list_to_binary(Outside)), <<0:32>>]),
+    {ok, _} = walk(C, 0, 2, [<<"esc">>]),
+    {error, ?EOPNOTSUPP} = setattr(C, 2, 1, 8#666, 0, 0),
+    {error, ?EINVAL} = setattr(C, 2, 8, 0, 0, 0),
+    {ok, <<>>} = setattr(C, 2, 32 bor 256, 0, 0, 1000000000),
+    {ok, <<"host only">>} = file:read_file(Outside),
+    {ok, #file_info{mode = Mode, mtime = MTime}} = file:read_file_info(Outside, [{time, posix}]),
+    8#600 = Mode band 8#777.
+
+%% A file the guest has open, whose name is then given to a link to a host
+%% file outside the share: a new size goes to the open file, not there.
+truncate_uses_the_open_file(Config) ->
+    Outside = outside_file(Config),
+    F = filename:join(share(Config), "f"),
+    ok = file:write_file(F, <<"shared">>),
+    C = mount(Config, false),
+    {ok, _} = walk(C, 0, 1, [<<"f">>]),
+    {ok, _} = rpc(C, ?Tlopen, <<1:32/little, 2:32/little>>),
+    ok = file:delete(F),
+    ok = file:make_symlink(Outside, F),
+    {ok, <<>>} = setattr(C, 1, 8, 0, 2, 0),
+    {ok, <<"host only">>} = file:read_file(Outside),
+    {ok, <<2:32/little, "sh">>} = rpc(C, ?Tread, <<1:32/little, 0:64, 10:32/little>>).
+
+%% A directory the guest has open, then replaced by a link to a host
+%% directory outside the share: reading the open directory must not list
+%% that one.
+swapped_directory_is_not_listed(Config) ->
+    Outside = filename:join(?config(root, Config), "outside"),
+    ok = filelib:ensure_dir(filename:join(Outside, "x")),
+    ok = file:write_file(filename:join(Outside, "secret"), <<>>),
+    D = filename:join(share(Config), "d"),
+    ok = file:make_dir(D),
+    C = mount(Config, false),
+    {ok, _} = walk(C, 0, 1, [<<"d">>]),
+    {ok, _} = rpc(C, ?Tlopen, <<1:32/little, 0:32>>),
+    ok = file:del_dir(D),
+    ok = file:make_symlink(Outside, D),
+    {error, ?ENOTDIR} = rpc(C, ?Treaddir, <<1:32/little, 0:64, 4096:32/little>>).
+
 %%% ------------------------------------------------------------- helpers ---
 
 share(Config) -> ?config(share, Config).
+
+%% A host file beside the share, not in it, that only its owner can read.
+outside_file(Config) ->
+    Outside = filename:join(?config(root, Config), "outside"),
+    ok = file:write_file(Outside, <<"host only">>),
+    ok = file:change_mode(Outside, 8#600),
+    Outside.
+
+setattr(C, Fid, Valid, Mode, Size, MSec) ->
+    rpc(C, ?Tsetattr, <<Fid:32/little, Valid:32/little, Mode:32/little, 0:32, 0:32,
+                        Size:64/little, 0:64, 0:64, MSec:64/little, 0:64>>).
 
 %% Connect, negotiate the version and attach to a new export of the share.
 mount(Config, ReadOnly) ->

@@ -523,10 +523,13 @@ open_file(S, Path, Flags) ->
             Fd
     end.
 
+%% The host calls behind a mode, a size and times follow a link at the end
+%% of the path, so each looks at what the name is first: a link the guest
+%% made could otherwise lead them to a host file outside the export.
 setattr(S, F, Valid, Mode, Size, ASec, MSec) ->
-    Host = host(S, F#fid.path),
-    _ = Valid band 1 =/= 0 andalso posix(file:change_mode(Host, Mode band 8#7777)),
-    _ = Valid band 8 =/= 0 andalso truncate(Host, Size),
+    Path = F#fid.path,
+    _ = Valid band 1 =/= 0 andalso chmod(S, Path, Mode),
+    _ = Valid band 8 =/= 0 andalso truncate(S, F, Size),
     Now = os:system_time(second),
     Times = [{#file_info.atime, case Valid band 128 of 0 -> Now; _ -> ASec end}
              || Valid band 16 =/= 0]
@@ -534,29 +537,66 @@ setattr(S, F, Valid, Mode, Size, ASec, MSec) ->
              || Valid band 32 =/= 0],
     case Times of
         [] -> ok;
-        _ ->
-            I0 = info(S, F#fid.path),
+        _ -> set_times(S, Path, Times)
+    end.
+
+set_times(S, Path, Times) ->
+    case info(S, Path) of
+        %% The file module sets the times of what a link points to, never
+        %% those of the link: a link keeps its own.
+        #file_info{type = symlink} ->
+            ok;
+        I0 ->
             I = lists:foldl(fun({K, V}, Acc) -> setelement(K, Acc, V) end,
                             I0#file_info{mode = undefined, uid = undefined,
                                          gid = undefined}, Times),
-            ok = posix(file:write_file_info(Host, I, [{time, posix}]))
+            ok = posix(file:write_file_info(host(S, Path), I, [{time, posix}]))
     end.
 
-truncate(Host, Size) ->
-    {ok, Fd} = posix(file:open(Host, [raw, binary, read, write])),
-    try
-        {ok, Size} = file:position(Fd, Size),
-        posix(file:truncate(Fd))
-    after
-        file:close(Fd)
+%% Linux gives a link no mode of its own.
+chmod(S, Path, Mode) ->
+    case info(S, Path) of
+        #file_info{type = symlink} -> throw({errno, errno(eopnotsupp)});
+        _ -> posix(file:change_mode(host(S, Path), Mode band 8#7777))
+    end.
+
+%% Through the fid's open file when it has one: the guest may have removed
+%% the name since, or put a link there. A file open for reading only cannot
+%% change size, and the name is used then, as for a fid that is not open.
+truncate(S, #fid{fd = undefined, path = Path}, Size) ->
+    truncate_path(S, Path, Size);
+truncate(S, #fid{fd = Fd, path = Path}, Size) ->
+    case set_size(Fd, Size) of
+        ok -> ok;
+        {error, _} -> truncate_path(S, Path, Size)
+    end.
+
+truncate_path(S, Path, Size) ->
+    case info(S, Path) of
+        #file_info{type = regular} ->
+            {ok, Fd} = posix(file:open(host(S, Path), [raw, binary, read, write])),
+            try posix(set_size(Fd, Size)) after file:close(Fd) end;
+        #file_info{type = directory} ->
+            throw({errno, errno(eisdir)});
+        _ ->
+            throw({errno, errno(einval)})
+    end.
+
+set_size(Fd, Size) ->
+    case file:position(Fd, Size) of
+        {ok, Size} -> file:truncate(Fd);
+        {error, _} = E -> E
     end.
 
 dir_entries(S, Path) ->
+    %% The directory may have been swapped for a link since the fid was
+    %% walked to it; listing the name would list where the link points.
+    Self = info(S, Path),
+    Self#file_info.type =:= directory orelse throw({errno, errno(enotdir)}),
     Names = case file:list_dir_all(host(S, Path)) of
                 {ok, Ns} -> lists:sort([name_bin(N) || N <- Ns]);
                 {error, Why} -> throw({errno, errno(Why)})
             end,
-    Self = info(S, Path),
     Parent = info(S, up(Path)),
     [{<<".">>, Path, Self}, {<<"..">>, up(Path), Parent}
      | [{N, Path ++ [N], I} || N <- Names, is_binary(N),
