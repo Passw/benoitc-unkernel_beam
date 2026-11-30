@@ -42,7 +42,7 @@ One machine runs per node: the process is registered as `uk_vm`.
 -record(st, {inst, irq_addr, input = <<>>, waiter, files = #{}, next_fd = 4,
              initrd = <<>>, tasks = #{}, task_pids = #{}, cols = 80, rows = 24,
              console, owner, stderr = <<>>, t0, shared,
-             vsock, vsock_rx = queue:new(), ninep}).
+             vsock, vsock_rx = queue:new(), ninep, block}).
 
 %%% ------------------------------------------------------------------ api ---
 
@@ -50,9 +50,11 @@ One machine runs per node: the process is registered as `uk_vm`.
 Boot a machine. `Opts`: `console`, `uk_console`'s mode (`none` unless set);
 `output`, a pid subscribed to the console from the start; `owner`, told
 `{unkernel_exit, Vm, Code, Reason}` when the kernel stops; `memory_mib`,
-guest memory, 128 unless set; `cmdline`, extra kernel arguments after the
-bundled ones; `vsock`, `false` to leave the device out; `compile`, `true` to
-let erlang_wasm's compiled tier translate the hottest functions to BEAM code.
+guest memory, 512 with a distro and 128 without unless set; `cmdline`,
+extra kernel arguments after the bundled ones; `vsock`, `false` to leave the
+device out; `compile`, `true` to let erlang_wasm's compiled tier translate
+the hottest functions to BEAM code; `distro`, `disks` and `data`, the disks
+(`unkernel_beam:boot/1`).
 """.
 start_link(Opts) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, [{timeout, infinity}]).
@@ -110,6 +112,15 @@ shared() -> persistent_term:get({?MODULE, shared}).
 
 init(Opts) ->
     process_flag(trap_exit, true),
+    try
+        start(Opts)
+    catch
+        throw:{stop, Why} ->
+            _ = persistent_term:erase({?MODULE, shared}),
+            {stop, Why}
+    end.
+
+start(Opts) ->
     Shared = atomics:new(2, [{signed, false}]),
     persistent_term:put({?MODULE, shared}, Shared),
     Default = filename:join(code:priv_dir(unkernel_beam), "unkernel.wasm"),
@@ -129,7 +140,11 @@ init(Opts) ->
     Initrd = custom(Mod, <<"unkernel.initrd">>),
     Cmdline = string:trim(<<(custom(Mod, <<"unkernel.cmdline">>))/binary, " ",
                             (maps:get(cmdline, Opts, <<>>))/binary>>),
-    MiB = maps:get(memory_mib, Opts, 128),
+    Disks = start_disks(Opts, Mod),
+    MiB = maps:get(memory_mib, Opts, case maps:is_key(distro, Opts) of
+                                         true -> 512;
+                                         false -> 128
+                                     end),
     {ok, Mem} = wasm_memory:new(MiB * 16, MiB * 16),
     T0 = erlang:monotonic_time(nanosecond),
     put(uk_t0, T0),
@@ -158,7 +173,7 @@ init(Opts) ->
                 undefined -> undefined;
                 _ -> {ok, P9} = uk_9p:start_link(Vsock), P9
             end,
-    uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd), Unit)),
+    uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd), Unit, Disks)),
     %% The terminal this node runs in, when it is one; 80 by 24 otherwise.
     {Cols, Rows} = case {io:columns(), io:rows()} of
                        {{ok, C}, {ok, R}} -> {C, R};
@@ -167,10 +182,10 @@ init(Opts) ->
     St = #st{inst = Inst, irq_addr = IrqAddr, initrd = Initrd,
              console = Console, owner = Owner, t0 = T0,
              shared = Shared, cols = Cols, rows = Rows, vsock = Vsock,
-             ninep = Ninep},
+             ninep = Ninep, block = case Disks of {B, _} -> B; none -> undefined end},
     persistent_term:put({?MODULE, context}, #{inst => Inst, irq_addr => IrqAddr,
                                                console => Console, t0 => T0,
-                                               vsock => Vsock}),
+                                               vsock => Vsock, disks => Disks}),
     {_, St1} = spawn_task(St, <<"_start">>, []),
     {ok, St1}.
 
@@ -297,9 +312,10 @@ handle_info(_Msg, St) ->
 
 %% The tasks are linked to this process but do not stop with it on their
 %% own: a stop is normal, and a parked task waits for a message forever.
-terminate(_Why, #st{task_pids = Ps, console = Console, vsock = Vsock, ninep = P9}) ->
+terminate(_Why, #st{task_pids = Ps, console = Console, vsock = Vsock, ninep = P9,
+                    block = Block}) ->
     _ = [exit(P, kill) || P <- maps:keys(Ps)],
-    _ = [exit(P, kill) || P <- [P9, Console, Vsock], is_pid(P)],
+    _ = [exit(P, kill) || P <- [P9, Console, Vsock, Block], is_pid(P)],
     _ = persistent_term:erase({?MODULE, context}),
     _ = persistent_term:erase({?MODULE, shared}),
     ok.
@@ -378,6 +394,40 @@ await_preload({Pid, Ref}) ->
         {'DOWN', Ref, process, Pid, _} -> {miss, preload_died}
     end.
 
+%% The disks, numbered in the order the SDK attaches them: the distro, then
+%% the caller's own, then the data disk, made from the kernel's template the
+%% first time. The kernel probes them once, from `_start', so they are open
+%% before it runs. `none' without any.
+start_disks(Opts, Mod) ->
+    Specs = [#{path => distro_path(D), read_only => true}
+             || D <- [maps:get(distro, Opts, undefined)], D =/= undefined]
+        ++ [disk_spec(D) || D <- maps:get(disks, Opts, [])]
+        ++ [data_spec(P, Mod) || P <- [maps:get(data, Opts, undefined)], P =/= undefined],
+    case Specs of
+        [] ->
+            none;
+        _ ->
+            case uk_block:start_link(Specs) of
+                {ok, Pid} -> {Pid, list_to_tuple(uk_block:table(Pid))};
+                {error, Why} -> throw({stop, Why})
+            end
+    end.
+
+%% A distro by name is an image `make alpine' or `make debian' fetched.
+distro_path(Name) when is_atom(Name) ->
+    filename:join(code:priv_dir(unkernel_beam), atom_to_list(Name) ++ ".erofs");
+distro_path(Path) ->
+    Path.
+
+disk_spec(#{path := Path} = D) -> #{path => Path, read_only => maps:get(read_only, D, false)};
+disk_spec(Path) -> #{path => Path, read_only => false}.
+
+data_spec(Path, Mod) ->
+    case uk_block:data_disk(Path, custom(Mod, <<"unkernel.datadisk">>)) of
+        ok -> #{path => Path, read_only => false};
+        {error, Why} -> throw({stop, {data, Path, Why}})
+    end.
+
 limits() ->
     #{fuel => infinity, timeout => infinity, max_depth => 16384}.
 
@@ -391,7 +441,7 @@ global(Inst, Name) ->
     {ok, [V]} = wasm:get_global(Inst, Name),
     V.
 
-banner(Inst, MiB, Cmdline, InitrdBytes, Unit) ->
+banner(Inst, MiB, Cmdline, InitrdBytes, Unit, Disks) ->
     Addr = global(Inst, <<"linux_banner">>),
     Banner = case wasm:read_memory(Inst, Addr, 160) of
                  {ok, B} -> hd(binary:split(B, <<0>>));
@@ -404,4 +454,13 @@ banner(Inst, MiB, Cmdline, InitrdBytes, Unit) ->
                      case Unit of
                          ok -> "compiled";
                          {miss, _} -> "interpreted"
-                     end])).
+                     end])
+      ++ disks_line(Disks)).
+
+disks_line(none) ->
+    [];
+disks_line({_, Table}) ->
+    Names = [io_lib:format("wd~c ~b MiB~s", [$a + I, Size bsr 20,
+                                              case Flags band 1 of 1 -> " ro"; 0 -> "" end])
+             || {I, {Size, Flags}} <- lists:enumerate(0, tuple_to_list(Table))],
+    io_lib:format("[unkernel_beam] disks: ~ts~n", [lists:join(", ", Names)]).
