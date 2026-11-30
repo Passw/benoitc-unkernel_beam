@@ -3,19 +3,24 @@
 # `dist/unkernel.wasm' is kept.
 UNKERNEL_VERSION = 0.3.0-261130-3ef745b
 
-.PHONY: all fetch unit run tcp shell test boot-test docs clean distclean
+.PHONY: all fetch unit run tcp shell test boot-test docs clean distclean FORCE
 
 all: priv/unkernel.wasm
 	rebar3 compile
 
 fetch: priv/unkernel.wasm
 
-priv/unkernel.wasm:
+# Fetched again when UNKERNEL_VERSION changes: the stamp is rewritten only
+# then, and a kernel older than its stamp is replaced.
+priv/unkernel.wasm: priv/unkernel.version
 	mkdir -p priv/.fetch
 	cd priv/.fetch && npm pack unkernel@$(UNKERNEL_VERSION) --silent >/dev/null
 	tar -xzf priv/.fetch/unkernel-$(UNKERNEL_VERSION).tgz -C priv/.fetch package/dist/unkernel.wasm
 	mv priv/.fetch/package/dist/unkernel.wasm $@
 	rm -rf priv/.fetch
+
+priv/unkernel.version: FORCE
+	@echo '$(UNKERNEL_VERSION)' | cmp -s - $@ || echo '$(UNKERNEL_VERSION)' > $@
 
 # The kernel's compiled code, built ahead of time from the functions a boot to
 # the prompt spends its time in (`priv/unkernel.hot'), which `uk_vm' loads
@@ -57,4 +62,4 @@ clean:
 	rebar3 clean
 
 distclean: clean
-	rm -f priv/unkernel.wasm
+	rm -f priv/unkernel.wasm priv/unkernel.version
