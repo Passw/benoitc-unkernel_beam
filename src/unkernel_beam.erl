@@ -27,6 +27,7 @@ it from Erlang the way the JavaScript SDK does from JavaScript.
 | `vm.connect(port)` | `connect/2,3`, then `uk_vsock` |
 | `vm.vsock.listen`, `vm.vsock.connect` | `vsock_listen/2`, `vsock_connect/2,3` |
 | `vm.mount(path, nodeFs(dir))` | `mount/3,4`, `unmount/2` |
+| `createKernel({ distro, disks })` | `boot/1` with `distro`, `disks`, `data` |
 
 Programs run through the guest's terminal server, kwtty, which the base
 system starts on vsock once it has booted; `exec/4` and the others wait for
@@ -35,7 +36,7 @@ it, five minutes unless you pass `timeout`. One machine runs per node.
 
 -compile({no_auto_import, [spawn/1, spawn/4]}).
 
--export([main/0, main_tcp/0, start/0, start/1]).
+-export([main/0, main/1, main_tcp/0, start/0, start/1]).
 -export([boot/1, stop/1, subscribe/1, unsubscribe/1, write/2, resize/3]).
 -export([exec/3, exec/4, spawn/1, spawn/4, connect/2, connect/3]).
 -export([vsock_listen/2, vsock_connect/2, vsock_connect/3]).
@@ -52,7 +53,12 @@ it, five minutes unless you pass `timeout`. One machine runs per node.
                        memory_mib => pos_integer(),
                        cmdline => iodata(),
                        vsock => boolean(),
-                       compile => boolean()}.
+                       compile => boolean(),
+                       distro => alpine | debian | file:filename_all(),
+                       disks => [file:filename_all()
+                                 | #{path := file:filename_all(),
+                                     read_only => boolean()}],
+                       data => file:filename_all()}.
 
 -doc "What `exec/4` takes.".
 -type exec_opts() :: #{input => iodata(),
@@ -83,7 +89,14 @@ a signal ended it; the other one is `undefined`.
 
 -doc "Boot with the console on this terminal, then halt the node.".
 -spec main() -> no_return().
-main() -> halt_with(start(#{console => stdio})).
+main() -> main([]).
+
+-doc """
+`main/0` with `boot/1` options from the command line, as `-s` passes them:
+`distro=alpine`, `data=PATH`.
+""".
+-spec main([atom()]) -> no_return().
+main(Args) -> halt_with(start(maps:merge(#{console => stdio}, cli_opts(Args)))).
 
 -doc "Boot with the console on `127.0.0.1:2323`, then halt the node.".
 -spec main_tcp() -> no_return().
@@ -109,6 +122,18 @@ start(Opts) ->
     ok = stop(Vm),
     Result.
 
+cli_opts(Args) ->
+    maps:from_list([cli_opt(string:split(atom_to_list(A), "=")) || A <- Args]).
+
+cli_opt(["distro", Name]) ->
+    {distro, case Name of
+                 "alpine" -> alpine;
+                 "debian" -> debian;
+                 Path -> Path
+             end};
+cli_opt(["data", Path]) -> {data, Path};
+cli_opt(Other) -> error({bad_argument, lists:join("=", Other)}).
+
 halt_with(Result) ->
     io:format("~n[unkernel_beam] ~p~n", [Result]),
     erlang:halt(case Result of quit -> 0; {exit, Code, _} -> Code end).
@@ -127,7 +152,14 @@ stops. `Opts`:
 - `vsock`: `false` to leave the device out, and with it `exec`, `spawn`
   and `connect`;
 - `compile`: `false` to boot interpreted even when `make unit` has built
-  the kernel's compiled code; `true`, the default, runs it.
+  the kernel's compiled code; `true`, the default, runs it;
+- `distro`: `alpine` or `debian`, an image `make alpine` or `make debian`
+  fetched, or the path of a distro image; the guest boots it under an
+  overlay root instead of the base shell, with 512 MiB unless
+  `memory_mib` says otherwise;
+- `disks`: more disks, each a path or `#{path, read_only}`;
+- `data`: the path of the data disk, which keeps the distro's changes
+  between boots; made from the kernel's template when it does not exist.
 """.
 -spec boot(boot_opts()) -> {ok, vm()} | {error, term()}.
 boot(Opts) ->

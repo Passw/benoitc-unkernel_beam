@@ -3,7 +3,7 @@
 # `dist/unkernel.wasm' is kept.
 UNKERNEL_VERSION = 0.3.0-261130-3ef745b
 
-.PHONY: all fetch unit hot run tcp shell test boot-test docs clean distclean FORCE
+.PHONY: all fetch unit hot alpine debian run tcp shell test boot-test docs clean distclean FORCE
 
 all: priv/unkernel.wasm
 	rebar3 compile
@@ -40,9 +40,19 @@ priv/unkernel.wasm.unit: priv/unkernel.wasm priv/unkernel.hot rebar.lock
 hot: all
 	escript scripts/hot-functions.escript
 
+# The distro images of the unkernel release that goes with the kernel,
+# checked against the release's index: Alpine (4 MB) and Debian (78 MB).
+alpine debian: %: priv/%.erofs
+
+priv/%.erofs: priv/unkernel.version
+	escript scripts/fetch-distro.escript $(UNKERNEL_VERSION) $*
+
 # Boots the kernel with its console on this terminal. Ctrl-] quits.
-run: all
-	erl -noshell -pa _build/default/lib/*/ebin -s unkernel_beam main
+# DISTRO=alpine or debian boots that distro instead of the base shell, and
+# DATA=PATH keeps its changes on a data disk there.
+run: all $(if $(DISTRO),priv/$(DISTRO).erofs)
+	erl -noshell -pa _build/default/lib/*/ebin -s unkernel_beam main \
+	    $(if $(DISTRO),distro=$(DISTRO)) $(if $(DATA),data=$(DATA))
 
 # The same, with the console on a TCP port instead:
 #   socat -,raw,echo=0 TCP:127.0.0.1:2323
@@ -68,4 +78,4 @@ clean:
 	rebar3 clean
 
 distclean: clean
-	rm -f priv/unkernel.wasm priv/unkernel.version
+	rm -f priv/unkernel.wasm priv/unkernel.version priv/*.erofs

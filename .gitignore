@@ -1,6 +1,8 @@
 _build/
 priv/unkernel.wasm
 priv/unkernel.version
+priv/*.erofs
+priv/*.erofs.part
 priv/unkernel-*.tgz
 *.beam
 erl_crash.dump

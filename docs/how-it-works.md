@@ -80,6 +80,24 @@ walked for a link to `/`. A request that changes a mode, a size or times
 also checks the file's own name, since the host calls behind them follow
 a link there, and a size goes through the open file when there is one.
 
+## Disks
+
+The kernel finds its disks once, at boot: it asks `block_info` for disk
+0, 1 and on until an answer is negative, and names them `/dev/wda`,
+`/dev/wdb` and so on. `uk_vm` opens them before `_start`, in the order
+the SDK attaches them: the distro, the caller's own, the data disk.
+
+The guest does not go by those names. The base system's `/init` mounts the
+disk labelled `kwroot` read-only as the lower layer of an overlay root, and
+the one labelled `kwdata` on `/data`, which then holds the overlay's upper
+layer. The kernel command line stays as it is.
+
+Each request reads its description and its pieces of guest memory inside
+the host call, and completes there, as the SDK's Node host does: the
+kernel then needs no interrupt for it. `uk_block` holds the files, since a
+raw file can only be used by the process that opened it and a request
+arrives in whichever task is running.
+
 ## The initrd and command line
 
 They come from the module's `unkernel.initrd` and `unkernel.cmdline` custom
@@ -89,17 +107,20 @@ sections, as the SDK reads them.
 
 | module | what it does | tested by |
 | --- | --- | --- |
-| `unkernel_beam` | the API: boot, console, programs, vsock, mounts | `uk_boot_SUITE` |
+| `unkernel_beam` | the API: boot, console, programs, vsock, mounts, disks | `uk_boot_SUITE` |
 | `uk_vm` | the machine: the instance, input, files, the vsock queue, parked tasks | `uk_boot_SUITE` |
 | `uk_host` | the kernel's imports | `uk_boot_SUITE` |
 | `uk_console` | the console: stdio, a TCP port, a log, or none; its subscribers | `uk_boot_SUITE` |
 | `uk_vsock` | the host's end of vsock: connections and listeners | `uk_vsock_SUITE` |
 | `uk_tty` | the kwtty client: sessions, `exec`, `connect` | `uk_vsock_SUITE` |
 | `uk_9p` | the 9p server for shared directories | `uk_9p_SUITE` |
+| `uk_block` | the disks' files, and the data disk made from the kernel's template | `uk_block_SUITE`, `uk_distro_SUITE` |
 
 `uk_vsock_SUITE` and `uk_9p_SUITE` play the guest's side of the protocol in
 the test, so they run in seconds and need no kernel. `uk_boot_SUITE` boots
 the kernel and takes minutes; it runs when `UNKERNEL_BOOT=1` is set.
+`uk_distro_SUITE` boots Alpine twice on one data disk; it runs when
+`UNKERNEL_DISTRO=1` is set.
 
 ## If you want to change something
 
@@ -108,6 +129,8 @@ the kernel and takes minutes; it runs when `UNKERNEL_BOOT=1` is set.
   (`dist/_chunks/core.mjs` in the npm package) is the reference for what
   each one expects.
 - **The vsock protocol**: `uk_vsock`, then run `uk_vsock_SUITE`.
+- **How a disk request is served**: `block_submit/2` in `uk_host`, then
+  run `uk_distro_SUITE`.
 - **How programs start**: the OPEN frame is built by `open_payload` in `uk_tty`.
 - **What the guest may do in a shared directory**: `uk_9p`, the `op/3`
   clauses for each request and `host/2` for the path check; then run
