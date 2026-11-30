@@ -29,6 +29,18 @@ not answer the wrong number of values.
 -define(NOTDIR, 54).
 -define(ROFS, 69).
 
+%% Linux errno values the block driver hands back, negated.
+-define(EIO, 5).
+-define(ENODEV, 19).
+-define(EROFS, 30).
+-define(EOPNOTSUPP, 95).
+
+%% The block driver's operations, and the most segments one request has.
+-define(BLOCK_READ, 0).
+-define(BLOCK_WRITE, 1).
+-define(BLOCK_FLUSH, 2).
+-define(BLOCK_MAX_SEGS, 128).
+
 -define(EVENTTYPE_CLOCK, 0).
 -define(EVENTTYPE_FD_READ, 1).
 -define(EVENTTYPE_FD_WRITE, 2).
@@ -78,9 +90,78 @@ host(<<"unkernel">>, <<"wasm_driver_vsock_recv">>, _, _) ->
                 {ok, [byte_size(Pkt)]}
         end
     end;
+host(<<"unkernel">>, <<"wasm_driver_block_info">>, _, _) ->
+    fun(Ctx, [Dev, InfoP]) -> {ok, [block_info(Ctx, u32(Dev), InfoP)]} end;
+host(<<"unkernel">>, <<"wasm_driver_block_submit">>, _, _) ->
+    fun(Ctx, [ReqP]) -> {ok, [block_submit(Ctx, ReqP)]} end;
+host(<<"unkernel">>, <<"wasm_driver_block_reap">>, _, _) ->
+    %% Every request completes inside its submit: none is ever pending.
+    fun(_Ctx, []) -> {ok, [0]} end;
 host(<<"unkernel">>, Name, Results, _) ->
     Value = absent(Name),
     fun(_Ctx, _Args) -> {ok, [Value || _ <- Results]} end.
+
+%%% -------------------------------------------------------------- block ---
+
+%% The kernel asks for disk 0, 1, ... until an answer is negative.
+block_info(Ctx, Dev, InfoP) ->
+    case maps:get(disks, context(), none) of
+        {_, Table} when Dev < tuple_size(Table) ->
+            {Size, Flags} = element(Dev + 1, Table),
+            ok = wasm:write_memory(Ctx, InfoP, <<Size:64/little, Flags:32/little,
+                                                 512:32/little>>),
+            0;
+        _ ->
+            -?ENODEV
+    end.
+
+%% A request: the disk, the operation, where and how much, and for a read or
+%% a write the pieces of guest memory it goes to or comes from. The answer
+%% is 0 or a negative errno, which the guest's file systems see as EIO.
+block_submit(Ctx, ReqP) ->
+    try
+        {ok, <<Dev:32/little, Op:32/little, Sector:64/little, Bytes:64/little,
+               NSegs:32/little, _Status:32>>} = wasm:read_memory(Ctx, ReqP, 32),
+        NSegs =< ?BLOCK_MAX_SEGS orelse throw(?EIO),
+        {Server, Table} = maps:get(disks, context(), none),
+        Dev < tuple_size(Table) orelse throw(?ENODEV),
+        {Size, _} = element(Dev + 1, Table),
+        Offset = Sector * 512,
+        Op =:= ?BLOCK_FLUSH orelse Offset + Bytes =< Size orelse throw(?EIO),
+        Segs = case NSegs of
+                   0 -> [];
+                   _ ->
+                       {ok, S} = wasm:read_memory(Ctx, ReqP + 32, 16 * NSegs),
+                       [{A, L} || <<A:64/little, L:64/little>> <= S]
+               end,
+        block_op(Op, Ctx, Server, Dev, Offset, Bytes, Segs)
+    catch
+        throw:Errno -> -Errno;
+        _:_ -> -?EIO
+    end.
+
+block_op(?BLOCK_READ, Ctx, Server, Dev, Offset, Bytes, Segs) ->
+    {ok, Data} = block_result(uk_block:read(Server, Dev, Offset, Bytes)),
+    _ = lists:foldl(fun({A, L}, Pos) ->
+                            ok = wasm:write_memory(Ctx, A, binary:part(Data, Pos, L)),
+                            Pos + L
+                    end, 0, Segs),
+    0;
+block_op(?BLOCK_WRITE, Ctx, Server, Dev, Offset, _Bytes, Segs) ->
+    Data = [begin {ok, D} = wasm:read_memory(Ctx, A, L), D end || {A, L} <- Segs],
+    ok = block_result(uk_block:write(Server, Dev, Offset, Data)),
+    0;
+block_op(?BLOCK_FLUSH, _Ctx, Server, Dev, _Offset, _Bytes, _Segs) ->
+    ok = block_result(uk_block:flush(Server, Dev)),
+    0;
+%% Discard, write-zeroes and anything else: the disks offer none of them.
+block_op(_Op, _Ctx, _Server, _Dev, _Offset, _Bytes, _Segs) ->
+    -?EOPNOTSUPP.
+
+block_result({error, erofs}) -> throw(?EROFS);
+block_result({error, enodev}) -> throw(?ENODEV);
+block_result({error, _}) -> throw(?EIO);
+block_result(R) -> R.
 
 wasi(<<"args_sizes_get">>, Args) ->
     fun(Ctx, [ArgcP, SizeP]) ->
@@ -351,9 +432,8 @@ absent(<<"wasm_driver_net_init">>) -> -1;
 absent(<<"wasm_driver_virtio_init">>) -> 0;
 absent(<<"kw_host_jit_caps">>) -> 0;
 absent(<<"kw_host_jit_compile">>) -> -1;
-absent(<<"wasm_driver_block_reap">>) -> 0;
 absent(Name) ->
-    case binary:match(Name, [<<"_init">>, <<"block_info">>, <<"block_submit">>]) of
+    case binary:match(Name, <<"_init">>) of
         nomatch -> 0;
-        _ -> -19
+        _ -> -?ENODEV
     end.
