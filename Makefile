@@ -3,7 +3,7 @@
 # `dist/unkernel.wasm' is kept.
 UNKERNEL_VERSION = 0.3.0-261130-3ef745b
 
-.PHONY: all fetch unit run tcp shell test boot-test docs clean distclean FORCE
+.PHONY: all fetch unit hot run tcp shell test boot-test docs clean distclean FORCE
 
 all: priv/unkernel.wasm
 	rebar3 compile
@@ -33,6 +33,12 @@ unit: all priv/unkernel.wasm.unit
 
 priv/unkernel.wasm.unit: priv/unkernel.wasm priv/unkernel.hot rebar.lock
 	escript _build/default/lib/wasm/scripts/wasm-units.escript _build/default/lib/unkernel_beam
+
+# Writes `priv/unkernel.hot' again from boots of this kernel, about seven
+# minutes. A function index belongs to one kernel build, so run it when
+# UNKERNEL_VERSION changes and commit the list with the new version.
+hot: all
+	escript scripts/hot-functions.escript
 
 # Boots the kernel with its console on this terminal. Ctrl-] quits.
 run: all
