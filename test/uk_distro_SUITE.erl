@@ -13,12 +13,14 @@ sets it.
 -include_lib("common_test/include/ct.hrl").
 
 -export([all/0, suite/0, init_per_suite/1, end_per_suite/1]).
--export([boots_alpine/1, distro_disk_is_read_only/1, data_disk_keeps_changes/1]).
+-export([boots_alpine/1, distro_disk_is_read_only/1, data_disk_keeps_changes/1,
+         restore_needs_the_data_disk_as_it_was/1]).
 
 suite() -> [{timetrap, {minutes, 40}}].
 
 all() ->
-    [boots_alpine, distro_disk_is_read_only, data_disk_keeps_changes].
+    [boots_alpine, distro_disk_is_read_only, data_disk_keeps_changes,
+     restore_needs_the_data_disk_as_it_was].
 
 init_per_suite(Config) ->
     Priv = code:priv_dir(unkernel_beam),
@@ -68,6 +70,29 @@ data_disk_keeps_changes(Config) ->
         unkernel_beam:stop(Vm)
     end.
 
+%% A snapshot does not copy the data disk: a restore needs it as it was,
+%% and refuses it once anything has written it since.
+restore_needs_the_data_disk_as_it_was(Config) ->
+    Data = ?config(data, Config),
+    File = filename:join(?config(priv_dir, Config), "alpine.snap"),
+    Vm = boot(Config, Data, "console-3.log"),
+    {ok, #{exit_code := 0}} =
+        unkernel_beam:exec(Vm, "sh", ["-c", "echo saved > /home/user/saved.txt"]),
+    ok = unkernel_beam:snapshot(Vm, File, #{stop => true}),
+    ct:pal("snapshot: ~b KiB", [filelib:file_size(File) div 1024]),
+    Vm2 = restore(Config, File, "console-4.log"),
+    try
+        {ok, #{stdout := <<"saved\n">>}} =
+            unkernel_beam:exec(Vm2, "cat", ["/home/user/saved.txt"]),
+        {ok, #{exit_code := 0}} =
+            unkernel_beam:exec(Vm2, "sh", ["-c", "echo on > /home/user/on.txt && sync"])
+    after
+        unkernel_beam:stop(Vm2)
+    end,
+    process_flag(trap_exit, true),
+    Changed = unicode:characters_to_binary(filename:absname(Data)),
+    {error, {restore, File, {disk_changed, Changed}}} = unkernel_beam:boot(#{restore => File}).
+
 %%% ------------------------------------------------------------- helpers ---
 
 boot(Config, Data, LogName) ->
@@ -81,6 +106,18 @@ boot(Config, Data, LogName) ->
     {Us, {ok, #{exit_code := 0}}} =
         timer:tc(fun() -> unkernel_beam:exec(Vm, "true", [], #{timeout => timer:minutes(20)}) end),
     ct:pal("booted: the first program answered ~.1f s after boot/1", [Us / 1.0e6]),
+    Vm.
+
+restore(Config, File, LogName) ->
+    Log = filename:join(?config(priv_dir, Config), LogName),
+    Writer = spawn(fun() -> {ok, F} = file:open(Log, [write, raw, binary]),
+                            console_log(F) end),
+    T0 = erlang:monotonic_time(millisecond),
+    {ok, Vm} = unkernel_beam:boot(#{restore => File, output => Writer}),
+    unlink(Vm),
+    {ok, #{exit_code := 0}} = unkernel_beam:exec(Vm, "true", [], #{timeout => timer:minutes(20)}),
+    ct:pal("restored: the first program answered ~b ms after boot/1",
+           [erlang:monotonic_time(millisecond) - T0]),
     Vm.
 
 console_log(F) ->

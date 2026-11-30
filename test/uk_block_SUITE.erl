@@ -9,12 +9,14 @@ needed. The kernel's side of the block device runs in `uk_distro_SUITE`.
 -export([all/0, init_per_testcase/2, end_per_testcase/2]).
 -export([read_write_flush/1, read_only_refuses_writes/1, size_in_whole_sectors/1,
          missing_disk_is_an_error/1, data_disk_from_template/1,
-         data_disk_is_never_replaced/1, kwsparse_refuses_bad_images/1]).
+         data_disk_is_never_replaced/1, kwsparse_refuses_bad_images/1,
+         seal_records_a_generation/1, read_only_disks_are_known_by_their_file/1]).
 
 all() ->
     [read_write_flush, read_only_refuses_writes, size_in_whole_sectors,
      missing_disk_is_an_error, data_disk_from_template, data_disk_is_never_replaced,
-     kwsparse_refuses_bad_images].
+     kwsparse_refuses_bad_images, seal_records_a_generation,
+     read_only_disks_are_known_by_their_file].
 
 init_per_testcase(_, Config) ->
     Dir = filename:join(?config(priv_dir, Config), integer_to_list(erlang:unique_integer([positive]))),
@@ -82,6 +84,40 @@ kwsparse_refuses_bad_images(_Config) ->
     refused(template(4096, 4096, [{1, <<0:4096/unit:8>>}])),
     refused(template(1 bsl 20, 1000, [])),
     refused(<<"not a kwsparse image">>).
+
+%% A snapshot seals a writable disk and records its generation beside it.
+%% The first write after a seal raises it, once; so does the first write
+%% after the disk is opened again, while opening alone does not.
+seal_records_a_generation(Config) ->
+    Path = file(Config, "gen.img", 1 bsl 20),
+    Spec = #{path => Path, read_only => false},
+    #{generation := none} = uk_block:identity(Spec),
+    {ok, B} = uk_block:start_link([Spec]),
+    ok = uk_block:write(B, 0, 0, <<"a">>),
+    {ok, [#{generation := {Uid, 0}} = Sealed]} = uk_block:seal(B),
+    Sealed = uk_block:identity(Spec),
+    ok = uk_block:write(B, 0, 0, <<"b">>),
+    ok = uk_block:write(B, 0, 512, <<"c">>),
+    #{generation := {Uid, 1}} = uk_block:identity(Spec),
+    {ok, [#{generation := {Uid, 1}}]} = uk_block:seal(B),
+    ok = gen_server:stop(B),
+    {ok, B2} = uk_block:start_link([Spec]),
+    #{generation := {Uid, 1}} = uk_block:identity(Spec),
+    ok = uk_block:write(B2, 0, 0, <<"d">>),
+    #{generation := {Uid, 2}} = uk_block:identity(Spec).
+
+%% A read-only disk is known by its path, size and mtime; the distro image
+%% by its content, wherever it lies.
+read_only_disks_are_known_by_their_file(Config) ->
+    Path = file(Config, "ro.img", 8192),
+    #{path := _, read_only := true, size := 8192, mtime := _} =
+        uk_block:identity(#{path => Path, read_only => true}),
+    Hash = crypto:hash(sha256, <<0:8192/unit:8>>),
+    Distro = #{path => Path, read_only => true, distro => true},
+    #{distro := true, size := 8192, sha256 := Hash} = uk_block:identity(Distro),
+    {ok, B} = uk_block:start_link([Distro]),
+    {ok, [#{sha256 := Hash}]} = uk_block:seal(B),
+    false = filelib:is_file(Path ++ ".kwsnap").
 
 %%% ------------------------------------------------------------- helpers ---
 

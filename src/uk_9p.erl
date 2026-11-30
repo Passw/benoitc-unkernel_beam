@@ -27,7 +27,7 @@ every request that would change something answers `EROFS`.
 """.
 -behaviour(gen_server).
 
--export([start_link/1, add/4, remove/2, export_at/2]).
+-export([start_link/1, add/4, remove/2, export_at/2, exports/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 %% The session, in a process of its own.
@@ -117,6 +117,9 @@ remove(Server, Name) -> gen_server:call(Server, {remove, Name}).
 -doc "The export mounted at guest path `Path`.".
 export_at(Server, Path) -> gen_server:call(Server, {export_at, Path}).
 
+-doc "The guest paths of every export, sorted.".
+exports(Server) -> gen_server:call(Server, exports).
+
 %%% ------------------------------------------------------------- callbacks ---
 
 init(Vsock) ->
@@ -156,6 +159,8 @@ handle_call({export_at, Path}, _From, #st{exports = Es} = St) ->
         [Name] -> {reply, {ok, Name}, St};
         [] -> {reply, {error, enoent}, St}
     end;
+handle_call(exports, _From, #st{exports = Es} = St) ->
+    {reply, lists:sort([P || #export{path = P} <- maps:values(Es)]), St};
 handle_call({attach, Name, Pid}, _From, #st{exports = Es} = St) ->
     case maps:find(Name, Es) of
         {ok, #export{conn = undefined} = E} ->

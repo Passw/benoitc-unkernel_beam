@@ -49,11 +49,12 @@ priv/%.erofs: priv/unkernel.version
 
 # Boots the kernel with its console on this terminal. Ctrl-] quits.
 # DISTRO=alpine or debian boots that distro instead of the base shell,
-# DATA=PATH keeps its changes on a data disk there, and NET=1 gives the
-# guest a network.
+# DATA=PATH keeps its changes on a data disk there, NET=1 gives the
+# guest a network, and RESTORE=FILE starts from a snapshot instead.
 run: all $(if $(DISTRO),priv/$(DISTRO).erofs)
 	erl -noshell -pa _build/default/lib/*/ebin -s unkernel_beam main \
-	    $(if $(DISTRO),distro=$(DISTRO)) $(if $(DATA),data=$(DATA)) $(if $(NET),net)
+	    $(if $(DISTRO),distro=$(DISTRO)) $(if $(DATA),data=$(DATA)) $(if $(NET),net) \
+	    $(if $(RESTORE),restore=$(RESTORE))
 
 # The same, with the console on a TCP port instead:
 #   socat -,raw,echo=0 TCP:127.0.0.1:2323

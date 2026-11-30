@@ -31,6 +31,7 @@ One machine runs per node: the process is registered as `uk_vm`.
          halt/1, stderr/1, info/0]).
 -export([vsock_init/2, vsock_rx_len/0, vsock_recv/0, vsock_deliver/2]).
 -export([net_rx_len/0, net_recv/0, net_deliver/2]).
+-export([snapshot/3, snapshot_point/0, snapshot_taken/3, snapshot_failed/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -include_lib("wasm/include/wasm.hrl").
@@ -39,13 +40,27 @@ One machine runs per node: the process is registered as `uk_vm`.
 -define(IRQ_CONSOLE, 2).
 -define(IRQ_NET, (1 bsl 2)).
 -define(IRQ_VSOCK, (1 bsl 6)).
+%% Park every task and call `wasm_snapshot_point'; with it, sync and drop
+%% the file caches first.
+-define(IRQ_SNAPSHOT, (1 bsl 8)).
+-define(IRQ_DROP_CACHES, (1 bsl 11)).
 -define(ENODEV, -19).
+-define(PAGE, 4096).
 
+%% The options that make the machine, which a snapshot records and a
+%% restore takes back; the others (`console', `output', `owner', `compile',
+%% `module') are the host's and may differ.
+-define(MACHINE_KEYS, [memory_mib, vsock, net, cmdline, distro, disks, data]).
+
+%% `snapshot': the snapshot asked for and not answered yet. `vsock_dev': what
+%% the guest's vsock driver told the host when it started, which a restored
+%% kernel does not tell again.
 -record(st, {inst, irq_addr, input = <<>>, waiter, files = #{}, next_fd = 4,
              initrd = <<>>, tasks = #{}, task_pids = #{}, cols = 80, rows = 24,
              console, owner, stderr = <<>>, t0, shared,
              vsock, vsock_rx = queue:new(), ninep, block,
-             net, net_rx = queue:new()}).
+             net, net_rx = queue:new(),
+             kernel, machine, resumable = false, snapshot, vsock_dev}).
 
 %% The guest's MAC, the SDK's.
 -define(MAC, <<16#52, 16#54, 0, 16#12, 16#34, 16#56>>).
@@ -82,6 +97,20 @@ vsock(Vm) -> gen_server:call(Vm, vsock).
 -doc "The 9p server (`uk_9p`), or `undefined` without vsock.".
 ninep(Vm) -> gen_server:call(Vm, ninep).
 
+-doc """
+Save the machine to `File` (`unkernel_beam:snapshot/3`). The kernel parks
+every task, and the host copies the guest's memory at that point.
+""".
+snapshot(Vm, File, Opts) ->
+    Ref = monitor(process, Vm),
+    R = gen_server:call(Vm, {snapshot, File, Opts}, infinity),
+    %% With `stop', the answer comes once the machine is gone.
+    case {R, maps:get(stop, Opts, false)} of
+        {ok, true} -> receive {'DOWN', Ref, process, _, _} -> ok end;
+        _ -> demonitor(Ref, [flush])
+    end,
+    R.
+
 %% The calls below are made from task processes, inside host functions.
 
 switch(Prev, Next, IsNew, PrevDead, Self) ->
@@ -115,6 +144,13 @@ net_recv() -> gen_server:call(?MODULE, net_recv, infinity).
 -doc "Queue a frame for the guest and raise the network interrupt.".
 net_deliver(Vm, Frame) -> gen_server:cast(Vm, {net_deliver, Frame}).
 
+%% The snapshot point, every task parked: whether a snapshot is wanted, and
+%% then the memory the task copied, or why the kernel could not park.
+snapshot_point() -> gen_server:call(?MODULE, snapshot_point, infinity).
+snapshot_taken(Bytes, Pages, MonotonicNs) ->
+    gen_server:call(?MODULE, {snapshot_taken, Bytes, Pages, MonotonicNs}, infinity).
+snapshot_failed(Errno, Blocker) -> gen_server:cast(?MODULE, {snapshot_failed, Errno, Blocker}).
+
 %% Read without a message: the shared counters, which a task asks on every
 %% clock read.
 stdin_queued() -> atomics:get(shared(), 1).
@@ -137,6 +173,7 @@ init(Opts) ->
 start(Opts) ->
     Shared = atomics:new(2, [{signed, false}]),
     persistent_term:put({?MODULE, shared}, Shared),
+    Restore = restore_file(Opts),
     Default = filename:join(code:priv_dir(unkernel_beam), "unkernel.wasm"),
     Path = maps:get(module, Opts, Default),
     %% The kernel's compiled code built ahead of time (`make unit') loads
@@ -150,17 +187,21 @@ start(Opts) ->
     {ok, Bin} = file:read_file(Path),
     %% Named by the hash of its bytes, which is what the unit is built for, so
     %% the kernel's tasks find it.
-    {ok, Mod} = wasm:compile(Bin, #{identity => {sha256, crypto:hash(sha256, Bin)}}),
+    Kernel = crypto:hash(sha256, Bin),
+    {ok, Mod} = wasm:compile(Bin, #{identity => {sha256, Kernel}}),
+    Machine = machine(Opts, Restore, Kernel),
     Initrd = custom(Mod, <<"unkernel.initrd">>),
     Cmdline = string:trim(<<(custom(Mod, <<"unkernel.cmdline">>))/binary, " ",
-                            (maps:get(cmdline, Opts, <<>>))/binary>>),
-    Disks = start_disks(Opts, Mod),
-    MiB = maps:get(memory_mib, Opts, case maps:is_key(distro, Opts) of
-                                         true -> 512;
-                                         false -> 128
-                                     end),
+                            (maps:get(cmdline, Machine))/binary>>),
+    ok = check_disks(Machine, Restore),
+    Disks = start_disks(Machine, Mod),
+    MiB = maps:get(memory_mib, Machine),
     {ok, Mem} = wasm_memory:new(MiB * 16, MiB * 16),
-    T0 = erlang:monotonic_time(nanosecond),
+    %% A restored guest's monotonic clock goes on from where it was saved.
+    T0 = erlang:monotonic_time(nanosecond) - case Restore of
+                                                 none -> 0;
+                                                 {_, #{monotonic_ns := Ns}} -> Ns
+                                             end,
     put(uk_t0, T0),
     Imports = uk_host:imports(Mod, #{args => [<<"vmlinux">>, Cmdline], t0 => T0}),
     Tier = case maps:get(compile, Opts, true) of
@@ -171,23 +212,31 @@ start(Opts) ->
                                   maps:merge(limits(), Tier)),
     Unit = await_preload(Preload),
     IrqAddr = global(Inst, <<"wasm_host_irqs">>),
+    ok = restore_memory(Inst, Restore),
     Owner = maps:get(owner, Opts),
     {ok, Console} = uk_console:start_link(maps:get(console, Opts, none),
                                           #{owner => Owner, vm => self(),
                                             output => maps:get(output, Opts, undefined)}),
     Vm = self(),
-    Vsock = case maps:get(vsock, Opts, true) of
+    Vsock = case maps:get(vsock, Machine) of
                 true ->
                     {ok, V} = uk_vsock:start_link(fun(P) -> vsock_deliver(Vm, P) end),
                     V;
                 false ->
                     undefined
             end,
+    VsockDev = case Restore of
+                   {_, #{vsock := {Cid, RxMax}}} when Vsock =/= undefined ->
+                       uk_vsock:device_ready(Vsock, Cid, RxMax),
+                       {Cid, RxMax};
+                   _ ->
+                       undefined
+               end,
     Ninep = case Vsock of
                 undefined -> undefined;
                 _ -> {ok, P9} = uk_9p:start_link(Vsock), P9
             end,
-    Net = case maps:get(net, Opts, false) of
+    Net = case maps:get(net, Machine) of
               false ->
                   undefined;
               NetOpts ->
@@ -196,22 +245,36 @@ start(Opts) ->
                   {ok, N} = uk_net:start_link(fun(F) -> net_deliver(Vm, F) end, NO),
                   N
           end,
-    uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd), Unit, Disks)),
+    uk_console:write(Console, banner(Inst, MiB, Cmdline, byte_size(Initrd), Unit, Disks,
+                                     Restore)),
     %% The terminal this node runs in, when it is one; 80 by 24 otherwise.
     {Cols, Rows} = case {io:columns(), io:rows()} of
                        {{ok, C}, {ok, R}} -> {C, R};
                        _ -> {80, 24}
                    end,
+    Input = case Restore of
+                none -> <<>>;
+                {_, #{input := In}} -> In
+            end,
+    atomics:put(Shared, 1, byte_size(Input)),
+    ok = restore_irqs(Inst, IrqAddr, Restore, {Cols, Rows}, Input),
     St = #st{inst = Inst, irq_addr = IrqAddr, initrd = Initrd,
              console = Console, owner = Owner, t0 = T0,
              shared = Shared, cols = Cols, rows = Rows, vsock = Vsock,
              ninep = Ninep, block = case Disks of {B, _} -> B; none -> undefined end,
-             net = Net},
+             net = Net, input = Input, kernel = Kernel, machine = Machine,
+             resumable = has_export(Mod, <<"kw_resume">>), vsock_dev = VsockDev},
     persistent_term:put({?MODULE, context}, #{inst => Inst, irq_addr => IrqAddr,
                                                console => Console, t0 => T0,
                                                vsock => Vsock, disks => Disks,
                                                net => Net, mac => ?MAC}),
-    {_, St1} = spawn_task(St, <<"_start">>, []),
+    %% A restored kernel enters at `kw_resume': its idle task, on a fresh
+    %% stack, resumes the parked tasks, each on a fresh stack too.
+    Entry = case Restore of
+                none -> <<"_start">>;
+                _ -> <<"kw_resume">>
+            end,
+    {_, St1} = spawn_task(St, Entry, []),
     {ok, St1}.
 
 handle_call({switch, Prev, Next, IsNew, PrevDead, Self}, _From, St0) ->
@@ -276,7 +339,7 @@ handle_call({vsock_init, _, _}, _From, #st{vsock = undefined} = St) ->
     {reply, ?ENODEV, St};
 handle_call({vsock_init, Cid, RxMax}, _From, #st{vsock = V} = St) ->
     uk_vsock:device_ready(V, Cid, RxMax),
-    {reply, 0, St};
+    {reply, 0, St#st{vsock_dev = {Cid, RxMax}}};
 handle_call(vsock_rx_len, _From, #st{vsock_rx = Q} = St) ->
     case queue:peek(Q) of
         {value, P} -> {reply, byte_size(P), St};
@@ -303,6 +366,66 @@ handle_call(vsock, _From, St) ->
     {reply, St#st.vsock, St};
 handle_call(ninep, _From, St) ->
     {reply, St#st.ninep, St};
+handle_call({snapshot, File, Opts}, From, St) ->
+    case snapshot_refusal(St) of
+        none ->
+            Stop = maps:get(stop, Opts, false),
+            Bits = ?IRQ_SNAPSHOT bor case maps:get(drop_caches, Opts, Stop) of
+                                         true -> ?IRQ_DROP_CACHES;
+                                         false -> 0
+                                     end,
+            Ref = make_ref(),
+            Timer = case maps:get(timeout, Opts, 60000) of
+                        infinity -> undefined;
+                        Ms -> erlang:send_after(Ms, self(), {snapshot_timeout, Ref})
+                    end,
+            raise(Bits, St),
+            {noreply, wake(St#st{snapshot = #{from => From, file => File, stop => Stop,
+                                              ref => Ref, timer => Timer}})};
+        Why ->
+            {reply, {error, Why}, St}
+    end;
+%% Every task is parked and nothing runs: the disks are sealed now, before
+%% the task copies the memory. A packet queued for the guest would be lost
+%% with the host's end of its device, so the snapshot is refused then, and
+%% the kernel resumes everything.
+handle_call(snapshot_point, _From, #st{snapshot = undefined} = St) ->
+    {reply, busy, St};
+handle_call(snapshot_point, _From, #st{snapshot = S, net_rx = NQ, vsock_rx = VQ} = St) ->
+    case [network_frames || not queue:is_empty(NQ)] ++ [vsock_packets || not queue:is_empty(VQ)] of
+        [] ->
+            case seal(St) of
+                {ok, Ids} ->
+                    {reply, {ok, maps:get(stop, S)}, St#st{snapshot = S#{disks => Ids}}};
+                {error, Why} ->
+                    {reply, busy, finish_snapshot({error, {disk, Why}}, St)}
+            end;
+        Queued ->
+            {reply, busy, finish_snapshot({error, {busy, Queued}}, St)}
+    end;
+handle_call({snapshot_taken, Bytes, Pages, Ns}, _From,
+            #st{snapshot = #{file := File, stop := Stop, disks := Ids}} = St) ->
+    Snap = #{version => 1, kernel => St#st.kernel, memory_bytes => Bytes,
+             monotonic_ns => Ns, console => {St#st.cols, St#st.rows},
+             input => St#st.input, vsock => St#st.vsock_dev,
+             machine => St#st.machine, disks => Ids, pages => Pages},
+    case Stop of
+        %% Nothing runs after the copy: the task waits for good, and the
+        %% machine stops once the file is written. Should that fail, it goes
+        %% on as after a snapshot without `stop'.
+        true ->
+            case uk_snapshot:save(Snap, File) of
+                ok -> {stop, normal, stop, finish_snapshot(ok, St)};
+                {error, _} = E -> {reply, continue, finish_snapshot(E, St)}
+            end;
+        false ->
+            #{from := From, timer := Timer} = St#st.snapshot,
+            cancel(Timer),
+            _ = spawn(fun() -> gen_server:reply(From, uk_snapshot:save(Snap, File)) end),
+            {reply, continue, St#st{snapshot = undefined}}
+    end;
+handle_call({snapshot_taken, _, _, _}, _From, St) ->
+    {reply, continue, St};
 handle_call(info, _From, St) ->
     {reply, #{tasks => map_size(St#st.task_pids), parked => map_size(St#st.tasks),
               input => byte_size(St#st.input), cols => St#st.cols,
@@ -326,6 +449,15 @@ handle_cast({stderr, Bytes}, #st{stderr = E} = St) ->
     All = <<E/binary, Bytes/binary>>,
     Keep = binary:part(All, max(0, byte_size(All) - 4096), min(4096, byte_size(All))),
     {noreply, St#st{stderr = Keep}};
+handle_cast({snapshot_failed, Errno, Blocker}, #st{snapshot = #{}} = St) ->
+    Why = case Blocker of
+              <<"-">> -> {errno, Errno};
+              <<>> -> {errno, Errno};
+              _ -> {not_parked, Blocker}
+          end,
+    {noreply, finish_snapshot({error, Why}, St)};
+handle_cast({snapshot_failed, _, _}, St) ->
+    {noreply, St};
 handle_cast({halt, Code}, #st{owner = Owner, stderr = E} = St) ->
     Reason = case Code of
                  253 -> {panic, string:trim(E)};
@@ -346,6 +478,8 @@ handle_info({'EXIT', Pid, Why}, #st{task_pids = Ps, owner = Owner} = St) ->
         error ->
             {noreply, St}
     end;
+handle_info({snapshot_timeout, Ref}, #st{snapshot = #{ref := Ref} = S} = St) ->
+    {noreply, finish_snapshot({error, timeout}, St#st{snapshot = S#{timer => undefined}})};
 handle_info(_Msg, St) ->
     {noreply, St}.
 
@@ -451,11 +585,9 @@ await_preload({Pid, Ref}) ->
 %% the caller's own, then the data disk, made from the kernel's template the
 %% first time. The kernel probes them once, from `_start', so they are open
 %% before it runs. `none' without any.
-start_disks(Opts, Mod) ->
-    Specs = [#{path => distro_path(D), read_only => true}
-             || D <- [maps:get(distro, Opts, undefined)], D =/= undefined]
-        ++ [disk_spec(D) || D <- maps:get(disks, Opts, [])]
-        ++ [data_spec(P, Mod) || P <- [maps:get(data, Opts, undefined)], P =/= undefined],
+start_disks(Machine, Mod) ->
+    Specs = disk_specs(Machine),
+    _ = [data_disk(P, Mod) || #{data := P} <- [Machine], P =/= none],
     case Specs of
         [] ->
             none;
@@ -466,20 +598,154 @@ start_disks(Opts, Mod) ->
             end
     end.
 
+disk_specs(#{distro := D, disks := Disks, data := Data}) ->
+    [#{path => distro_path(D), read_only => true, distro => true} || D =/= none]
+        ++ Disks
+        ++ [#{path => Data, read_only => false} || Data =/= none].
+
 %% A distro by name is an image `make alpine' or `make debian' fetched.
-distro_path(Name) when is_atom(Name) ->
-    filename:join(code:priv_dir(unkernel_beam), atom_to_list(Name) ++ ".erofs");
-distro_path(Path) ->
+distro_path({name, Name}) ->
+    filename:join(code:priv_dir(unkernel_beam), <<Name/binary, ".erofs">>);
+distro_path({path, Path}) ->
     Path.
 
-disk_spec(#{path := Path} = D) -> #{path => Path, read_only => maps:get(read_only, D, false)};
-disk_spec(Path) -> #{path => Path, read_only => false}.
+disk_spec(#{path := Path} = D) -> #{path => absolute(Path), read_only => maps:get(read_only, D, false)};
+disk_spec(Path) -> #{path => absolute(Path), read_only => false}.
 
-data_spec(Path, Mod) ->
+data_disk(Path, Mod) ->
     case uk_block:data_disk(Path, custom(Mod, <<"unkernel.datadisk">>)) of
-        ok -> #{path => Path, read_only => false};
+        ok -> ok;
         {error, Why} -> throw({stop, {data, Path, Why}})
     end.
+
+%%% ------------------------------------------------------------ snapshots ---
+
+snapshot_refusal(#st{snapshot = #{}}) ->
+    in_progress;
+snapshot_refusal(#st{resumable = false}) ->
+    kernel_cannot_resume;
+snapshot_refusal(#st{ninep = undefined}) ->
+    none;
+%% A restored kernel resets its vsock connections, and a 9p mount rides on
+%% one: it would be dead in the restored machine.
+snapshot_refusal(#st{ninep = P9}) ->
+    case uk_9p:exports(P9) of
+        [] -> none;
+        Paths -> {mounted, Paths}
+    end.
+
+seal(#st{block = undefined}) -> {ok, []};
+seal(#st{block = B}) -> uk_block:seal(B).
+
+finish_snapshot(Result, #st{snapshot = #{from := From, timer := Timer}} = St) ->
+    cancel(Timer),
+    gen_server:reply(From, Result),
+    St#st{snapshot = undefined}.
+
+cancel(undefined) -> ok;
+cancel(Timer) -> _ = erlang:cancel_timer(Timer), ok.
+
+restore_file(Opts) ->
+    case maps:find(restore, Opts) of
+        error ->
+            none;
+        {ok, File} ->
+            case uk_snapshot:load(File) of
+                {ok, Snap} -> {File, Snap};
+                {error, Why} -> throw({stop, {restore, File, Why}})
+            end
+    end.
+
+%% The machine's own options, as a snapshot records them: every path
+%% absolute, the distro by name or by path, the defaults filled in. A
+%% restore takes the saved ones; an option given beside `restore' must say
+%% the same.
+machine(Opts, none, _Kernel) ->
+    Given = given(Opts),
+    maps:merge(#{memory_mib => case maps:get(distro, Given, none) of
+                                   none -> 128;
+                                   _ -> 512
+                               end,
+                 vsock => true, net => false, cmdline => <<>>, distro => none,
+                 disks => [], data => none},
+               Given);
+machine(Opts, {File, #{kernel := Saved, machine := M, memory_bytes := Bytes}}, Kernel) ->
+    Saved =:= Kernel orelse throw({stop, {restore, File, another_kernel}}),
+    Bytes =:= maps:get(memory_mib, M) bsl 20 orelse throw({stop, {restore, File, corrupt}}),
+    case [K || {K, V} <- maps:to_list(given(Opts)), maps:get(K, M) =/= V] of
+        [] -> M;
+        Keys -> throw({stop, {restore, File, {differs, lists:sort(Keys)}}})
+    end.
+
+given(Opts) ->
+    maps:from_list([{K, machine_value(K, V)} || K := V <- maps:with(?MACHINE_KEYS, Opts)]).
+
+machine_value(distro, undefined) -> none;
+machine_value(distro, none) -> none;
+machine_value(distro, Name) when is_atom(Name) -> {name, atom_to_binary(Name)};
+machine_value(distro, Path) -> {path, absolute(Path)};
+machine_value(disks, Disks) -> [disk_spec(D) || D <- Disks];
+machine_value(data, undefined) -> none;
+machine_value(data, none) -> none;
+machine_value(data, Path) -> absolute(Path);
+machine_value(net, #{} = Net) -> maps:with([host_loopback], Net);
+machine_value(cmdline, Cmdline) -> iolist_to_binary(Cmdline);
+machine_value(_, V) -> V.
+
+absolute(Path) -> unicode:characters_to_binary(filename:absname(Path)).
+
+has_export(#module{exports = Es}, Name) ->
+    lists:keymember(Name, #export.name, Es).
+
+%% A disk the snapshot knew must be as it was: nothing wrote it since.
+check_disks(_Machine, none) ->
+    ok;
+check_disks(Machine, {File, #{disks := Saved}}) ->
+    Specs = disk_specs(Machine),
+    length(Specs) =:= length(Saved) orelse throw({stop, {restore, File, corrupt}}),
+    _ = [throw({stop, {restore, File, {disk_changed, P}}})
+         || {#{path := P} = S, Id} <- lists:zip(Specs, Saved), uk_block:identity(S) =/= Id],
+    ok.
+
+%% The snapshot's pages over a fresh instance's memory. Below `_end' the
+%% instance holds the kernel image its data segments wrote, which the guest
+%% may have freed and reused since: every page there that the snapshot left
+%% out, a free page, is cleared. Above it, a fresh memory is zero already.
+restore_memory(_Inst, none) ->
+    ok;
+restore_memory(Inst, {_, #{pages := Pages}}) ->
+    _ = [ok = wasm:write_memory(Inst, Off, Bin) || {Off, Bin} <- Pages],
+    End = (global(Inst, <<"_end">>) + ?PAGE - 1) band bnot (?PAGE - 1),
+    _ = [zero(Inst, A, B) || {A, B} <- gaps(Pages, 0, End)],
+    ok.
+
+gaps([{Off, Bin} | Rest], From, End) when From < End ->
+    [{From, min(Off, End)} || Off > From] ++ gaps(Rest, Off + byte_size(Bin), End);
+gaps(_, From, End) when From < End ->
+    [{From, End}];
+gaps(_, _, _) ->
+    [].
+
+zero(Inst, A, B) when A < B ->
+    N = min(B - A, 1 bsl 20),
+    ok = wasm:write_memory(Inst, A, <<0:(N * 8)>>),
+    zero(Inst, A + N, B);
+zero(_, _, _) ->
+    ok.
+
+%% What the kernel had raised before the snapshot is gone; console input
+%% waiting, or a console of another size, is news for the restored one.
+restore_irqs(_Inst, _Addr, none, _Size, _Input) ->
+    ok;
+restore_irqs(Inst, Addr, {_, #{console := Saved}}, Size, Input) ->
+    Bits = case Saved =:= Size andalso Input =:= <<>> of
+               true -> 0;
+               false -> ?IRQ_CONSOLE
+           end,
+    wasm:write_memory(Inst, Addr, <<Bits:32/little>>).
+
+restored_line(none) -> [];
+restored_line({File, _}) -> io_lib:format("[unkernel_beam] restored from ~ts~n", [File]).
 
 limits() ->
     #{fuel => infinity, timeout => infinity, max_depth => 16384}.
@@ -494,7 +760,7 @@ global(Inst, Name) ->
     {ok, [V]} = wasm:get_global(Inst, Name),
     V.
 
-banner(Inst, MiB, Cmdline, InitrdBytes, Unit, Disks) ->
+banner(Inst, MiB, Cmdline, InitrdBytes, Unit, Disks, Restore) ->
     Addr = global(Inst, <<"linux_banner">>),
     Banner = case wasm:read_memory(Inst, Addr, 160) of
                  {ok, B} -> hd(binary:split(B, <<0>>));
@@ -508,7 +774,7 @@ banner(Inst, MiB, Cmdline, InitrdBytes, Unit, Disks) ->
                          ok -> "compiled";
                          {miss, _} -> "interpreted"
                      end])
-      ++ disks_line(Disks)).
+      ++ disks_line(Disks) ++ restored_line(Restore)).
 
 disks_line(none) ->
     [];
