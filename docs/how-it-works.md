@@ -109,6 +109,32 @@ the guest queue on `uk_vm`, which raises the network's interrupt, as for
 vsock. The guest's checksums are left partial by its device and never
 checked; every frame the host builds has complete ones.
 
+## Snapshots
+
+A task's stack is an Erlang process stopped inside a host call, and no
+process can be saved. The kernel brings its tasks to where that does not
+matter: a park cycle (`/proc/kwpark`, or bit 8 of the IRQ word) stops each
+one at a point where all of its state is in guest memory, then starts it
+again on a fresh stack, which here is a new process at `ret_from_fork`.
+`uk_vm` then drops the old one.
+
+A snapshot is a cycle that ends in `wasm_snapshot_point`. There, with every
+task parked and nothing running, `uk_vm` refuses if packets wait for the
+guest and seals the disks (`uk_block:seal/1`). The task in the call copies
+the memory but for the pages the kernel lists as free, and `uk_snapshot`
+writes it with the few values the host held: the guest's clock, unread
+console input, what the vsock driver said at its start, the machine's
+options and each disk's identity. With `stop` the call never returns, and
+the machine stops once the file is written.
+
+A restore checks the kernel build and the disks, instantiates the kernel
+as for a boot, writes the pages over the fresh memory, clears the free
+pages the kernel image's data segments filled, offsets the monotonic clock
+so the guest's goes on, and starts the first task at `kw_resume` instead
+of `_start`. The kernel resumes every parked task on a fresh stack, steps
+its wall clock, reseeds its random numbers and resets its vsock
+connections. Upstream's `.agents/kernel/parking.md` is the kernel's side.
+
 ## The initrd and command line
 
 They come from the module's `unkernel.initrd` and `unkernel.cmdline` custom
@@ -119,13 +145,14 @@ sections, as the SDK reads them.
 | module | what it does | tested by |
 | --- | --- | --- |
 | `unkernel_beam` | the API: boot, console, programs, vsock, mounts, disks | `uk_boot_SUITE` |
-| `uk_vm` | the machine: the instance, input, files, the vsock queue, parked tasks | `uk_boot_SUITE` |
+| `uk_vm` | the machine: the instance, input, files, the vsock queue, parked tasks, snapshots and restores | `uk_boot_SUITE`, `uk_restore_SUITE` |
 | `uk_host` | the kernel's imports | `uk_boot_SUITE` |
 | `uk_console` | the console: stdio, a TCP port, a log, or none; its subscribers | `uk_boot_SUITE` |
 | `uk_vsock` | the host's end of vsock: connections and listeners | `uk_vsock_SUITE` |
 | `uk_tty` | the kwtty client: sessions, `exec`, `connect` | `uk_vsock_SUITE` |
 | `uk_9p` | the 9p server for shared directories | `uk_9p_SUITE` |
-| `uk_block` | the disks' files, and the data disk made from the kernel's template | `uk_block_SUITE`, `uk_distro_SUITE` |
+| `uk_block` | the disks' files, their write generations, and the data disk made from the kernel's template | `uk_block_SUITE`, `uk_distro_SUITE` |
+| `uk_snapshot` | the snapshot file: writing it, reading and checking it | `uk_snapshot_SUITE`, `uk_restore_SUITE` |
 | `uk_net` | the network: ARP, DHCP, DNS, ICMP, UDP flows, the TCP connections | `uk_net_SUITE`, `uk_boot_SUITE` |
 | `uk_net_tcp` | one TCP connection of the guest, over a host socket | `uk_net_SUITE` |
 | `uk_net_pkt` | frames: parsing, building, checksums | `uk_net_SUITE` |
@@ -133,8 +160,9 @@ sections, as the SDK reads them.
 `uk_vsock_SUITE`, `uk_9p_SUITE` and `uk_net_SUITE` play the guest's side of
 the protocol in the test, so they run in seconds and need no kernel. `uk_boot_SUITE` boots
 the kernel and takes minutes; it runs when `UNKERNEL_BOOT=1` is set.
-`uk_distro_SUITE` boots Alpine twice on one data disk; it runs when
-`UNKERNEL_DISTRO=1` is set.
+`uk_restore_SUITE` saves a booted machine and restores it; it also runs
+when `UNKERNEL_BOOT=1` is set. `uk_distro_SUITE` boots Alpine on one data
+disk, again, and from a snapshot; it runs when `UNKERNEL_DISTRO=1` is set.
 
 ## If you want to change something
 
@@ -148,6 +176,11 @@ the kernel and takes minutes; it runs when `UNKERNEL_BOOT=1` is set.
 - **What the network answers**: `input/3` in `uk_net`, and `uk_net_tcp`
   for TCP; then run `uk_net_SUITE`.
 - **How programs start**: the OPEN frame is built by `open_payload` in `uk_tty`.
+- **What a snapshot holds**: the map `uk_vm` builds in its
+  `snapshot_taken` call, and its checks in `uk_snapshot`; a host value the
+  restored kernel will not tell again goes in both, and `uk_vm`'s
+  `start/1` gives it back. Then run `uk_snapshot_SUITE` and
+  `uk_restore_SUITE`.
 - **What the guest may do in a shared directory**: `uk_9p`, the `op/3`
   clauses for each request and `host/2` for the path check; then run
   `uk_9p_SUITE`.

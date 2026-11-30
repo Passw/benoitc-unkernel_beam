@@ -80,6 +80,8 @@ ok = unkernel_beam:stop(Vm).
 | `vm.mount(path, nodeFs(dir))` | `mount/3,4`, `unmount/2` |
 | `createKernel({ distro, disks })` | `boot/1` with `distro`, `disks`, `data` |
 | `createKernel({ net: directBackend() })` | `boot/1` with `net` |
+| `kernel.snapshot()` | `snapshot/2,3` |
+| `createKernel({ restore })` | `boot/1` with `restore` |
 
 The guides go through each one:
 
@@ -94,6 +96,8 @@ The guides go through each one:
   keeps their changes.
 - [Use the network](docs/network.md): DHCP, DNS, TCP and UDP through the
   node's sockets.
+- [Save and restore a machine](docs/snapshots.md): a running machine to a
+  file, and new machines from it in a few seconds.
 - [How it works](docs/how-it-works.md): the host, module by module.
 
 `rebar3 ex_doc` builds them with the API reference into `doc/`.
@@ -134,6 +138,13 @@ The code covers the 329 functions a boot to the prompt spends its time in
 every other function runs interpreted. `make hot` finds them again, by
 profiling boots, when the kernel changes.
 
+A machine restored from a snapshot (`boot/1` with `restore`) skips the
+kernel's start and the base system's. Its first program answered 1.9 s
+after `boot/1`, against 5.2 s for a boot, and 2.4 s against 10.2 s for
+Alpine: medians of four interleaved runs on the M4 Pro, each in a fresh
+node, at a load of 6 to 13 ([Save and restore a
+machine](docs/snapshots.md)).
+
 Expect a slower machine to take longer: on a GitHub-hosted runner
 (`ubuntu-latest`) the boot suite, which boots once and runs nine checks,
 takes 2 min 56 s, against 56 s on the M4 Pro.
@@ -170,14 +181,17 @@ starts.
 ```sh
 rebar3 ct                                           # no kernel needed, seconds
 UNKERNEL_BOOT=1 rebar3 ct --suite uk_boot_SUITE     # boots the kernel, minutes
-UNKERNEL_DISTRO=1 rebar3 ct --suite uk_distro_SUITE # boots Alpine twice, minutes
+UNKERNEL_BOOT=1 rebar3 ct --suite uk_restore_SUITE  # saves it and restores it
+UNKERNEL_DISTRO=1 rebar3 ct --suite uk_distro_SUITE # boots Alpine, minutes
 ```
 
 The first run plays the guest's side of vsock, kwtty, 9p and the network
-in the test itself, and works the disk server on scratch files. The second
-boots the kernel and drives it through the API, network included. The
-third boots Alpine on a data disk, then again on the same disk; it needs
-`make alpine`. CI runs all three.
+in the test itself, and works the disk server and the snapshot file on
+scratch files. The second boots the kernel and drives it through the API,
+network included. The third saves a booted machine, going on and
+stopping, and restores each save. The fourth boots Alpine on a data disk,
+then again on the same disk, then from a snapshot; it needs `make alpine`.
+CI runs all four.
 
 ## License
 
