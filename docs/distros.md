@@ -73,7 +73,7 @@ ok = unkernel_beam:stop(Vm).
   `#{path => Path, read_only => true}`. The guest sees them as `/dev/wdb`,
   `/dev/wdc` and so on, and the data disk last. The kernel finds its disks
   once, at boot.
-- The machine has no network yet, so `apk add` and `apt-get` cannot fetch
-  packages.
+- `apk add` and `apt-get` need a network: boot with `net => true`
+  ([Use the network](network.md)).
 - The distro images go with the kernel: `make` fetches them again when
   `UNKERNEL_VERSION` changes.

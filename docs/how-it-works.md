@@ -96,6 +96,19 @@ kernel then needs no interrupt for it. `uk_block` holds the files, since a
 raw file can only be used by the process that opened it and a request
 arrives in whichever task is running.
 
+## The network
+
+The guest's network device moves whole Ethernet frames. What the guest
+sends goes to `uk_net`, which is everything at the other end of the wire:
+it answers ARP for the subnet, DHCP with the guest's one address, DNS from
+the host's resolver, and pings to the gateway. Each TCP connection is a
+`uk_net_tcp` process: the guest's SYN becomes a host connect, and the
+SYN-ACK goes out only once it succeeds, so a refused host is a refused
+connect in the guest. Each UDP flow is a connected host socket. Frames for
+the guest queue on `uk_vm`, which raises the network's interrupt, as for
+vsock. The guest's checksums are left partial by its device and never
+checked; every frame the host builds has complete ones.
+
 ## The initrd and command line
 
 They come from the module's `unkernel.initrd` and `unkernel.cmdline` custom
@@ -113,9 +126,12 @@ sections, as the SDK reads them.
 | `uk_tty` | the kwtty client: sessions, `exec`, `connect` | `uk_vsock_SUITE` |
 | `uk_9p` | the 9p server for shared directories | `uk_9p_SUITE` |
 | `uk_block` | the disks' files, and the data disk made from the kernel's template | `uk_block_SUITE`, `uk_distro_SUITE` |
+| `uk_net` | the network: ARP, DHCP, DNS, ICMP, UDP flows, the TCP connections | `uk_net_SUITE`, `uk_boot_SUITE` |
+| `uk_net_tcp` | one TCP connection of the guest, over a host socket | `uk_net_SUITE` |
+| `uk_net_pkt` | frames: parsing, building, checksums | `uk_net_SUITE` |
 
-`uk_vsock_SUITE` and `uk_9p_SUITE` play the guest's side of the protocol in
-the test, so they run in seconds and need no kernel. `uk_boot_SUITE` boots
+`uk_vsock_SUITE`, `uk_9p_SUITE` and `uk_net_SUITE` play the guest's side of
+the protocol in the test, so they run in seconds and need no kernel. `uk_boot_SUITE` boots
 the kernel and takes minutes; it runs when `UNKERNEL_BOOT=1` is set.
 `uk_distro_SUITE` boots Alpine twice on one data disk; it runs when
 `UNKERNEL_DISTRO=1` is set.
@@ -129,6 +145,8 @@ the kernel and takes minutes; it runs when `UNKERNEL_BOOT=1` is set.
 - **The vsock protocol**: `uk_vsock`, then run `uk_vsock_SUITE`.
 - **How a disk request is served**: `block_submit/2` in `uk_host`, then
   run `uk_distro_SUITE`.
+- **What the network answers**: `input/3` in `uk_net`, and `uk_net_tcp`
+  for TCP; then run `uk_net_SUITE`.
 - **How programs start**: the OPEN frame is built by `open_payload` in `uk_tty`.
 - **What the guest may do in a shared directory**: `uk_9p`, the `op/3`
   clauses for each request and `host/2` for the path check; then run
