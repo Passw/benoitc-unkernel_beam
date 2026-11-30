@@ -221,7 +221,8 @@ handle_call({switch, Prev, Next, IsNew, PrevDead, Self}, _From, St0) ->
           end,
     St2 = case IsNew of
               true ->
-                  {_, St} = spawn_task(St1, <<"ret_from_fork">>, [Prev, Next]),
+                  {_, St} = spawn_task(drop_stack(Next, St1), <<"ret_from_fork">>,
+                                       [Prev, Next]),
                   St;
               false ->
                   resume(Next, Prev, St1)
@@ -384,6 +385,20 @@ run_task(Entry, Args) ->
     exit({returned, wasm:call(Inst, Entry, Args, limits())}).
 
 park(Task, Pid, #st{tasks = Ts} = St) -> St#st{tasks = Ts#{Task => Pid}}.
+
+%% A parked task can be started again on a fresh stack: after a park cycle
+%% (`/proc/kwpark', the base of snapshots) the kernel resumes every task
+%% that way. Its old stack never runs again, so the process waiting in it
+%% goes, unlinked first, since it ends by our hand and not on its own.
+drop_stack(Task, #st{tasks = Ts, task_pids = Ps} = St) ->
+    case maps:take(Task, Ts) of
+        {Pid, Ts1} ->
+            unlink(Pid),
+            exit(Pid, kill),
+            St#st{tasks = Ts1, task_pids = maps:remove(Pid, Ps)};
+        error ->
+            St
+    end.
 
 resume(Next, Prev, #st{tasks = Ts, owner = Owner} = St) ->
     case maps:take(Next, Ts) of
