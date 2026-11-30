@@ -56,6 +56,10 @@ Only what is under the directory you shared.
 - Every request checks that no directory on its path has become a link. A
   guest that swaps a directory for a link to `/` cannot reach the host's
   `/` either.
+- A mode, a size or times given to a link change nothing outside the
+  share: a mode answers `EOPNOTSUPP`, a size `EINVAL`, and the times are
+  left as they are. A size given to an open file goes to that file, even
+  if its name has become a link since.
 - Files are read and written with the rights of the Erlang node. The guest
   sees them owned by uid 1000, the distro images' user; changing an owner
   is ignored.
