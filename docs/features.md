@@ -28,7 +28,7 @@ to save and restore its sessions.
 
 A restore writes every saved page into a fresh memory (`restore_memory/2`
 in `uk_vm`). erlang_wasm can lay a memory over an image without copying
-it, and copy a page only on its first write (`wasm_memory:with_image/4`,
-which `wasm:restore/3` uses). A restore would then cost the pages the
+it, and copy a page only on its first write: `wasm:restore/3` does so
+through `wasm_memory`. A restore would then cost the pages the
 machine writes, not all the pages in the file. It needs the kernel's
 imported memory to be created over an image.
