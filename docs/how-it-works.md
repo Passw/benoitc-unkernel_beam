@@ -8,7 +8,7 @@ names the module that does each part and the test that checks it.
 ## The kernel and its host
 
 `unkernel.wasm` is Linux 7.3 compiled to one WebAssembly module, with an
-emulator for aarch64 user programs inside it. It imports 56 functions: WASI
+emulator for aarch64 user programs inside it. It imports 83 functions: WASI
 for its console, clocks and initrd, and an `unkernel` interface for the
 context switch and the devices. Whoever provides those functions is the
 host. The SDK's host is JavaScript; this one is Erlang, on erlang_wasm.

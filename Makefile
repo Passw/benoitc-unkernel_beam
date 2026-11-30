@@ -1,7 +1,7 @@
 # The kernel is GPL-2.0 and somebody else's build, so it is fetched, not
 # committed. This is the npm package the unkernel CLI ships; only its
 # `dist/unkernel.wasm' is kept.
-UNKERNEL_VERSION = 0.2.0-261127-3b71fa5
+UNKERNEL_VERSION = 0.3.0-261130-3ef745b
 
 .PHONY: all fetch unit run tcp shell test boot-test docs clean distclean
 

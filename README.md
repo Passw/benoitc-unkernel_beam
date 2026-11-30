@@ -20,7 +20,7 @@ You need Erlang/OTP 29, rebar3, and `npm` to fetch the kernel once. No C or
 WebAssembly toolchain.
 
 ```sh
-make fetch    # downloads unkernel.wasm (11 MB) from npm, once
+make fetch    # downloads unkernel.wasm (13 MB) from npm, once
 make unit     # compiles the kernel's boot code ahead of time, once
 make run      # the console is this terminal; Ctrl-] quits
 ```
