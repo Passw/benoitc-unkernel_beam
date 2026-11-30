@@ -30,6 +30,14 @@ the kernel boots on compiled code; without it, it boots interpreted. Run it
 again after you upgrade erlang_wasm: a unit fits one release, and the kernel
 boots interpreted on a unit made for another.
 
+To boot Alpine or Debian instead of the base shell, name it. Its image is
+fetched once from the unkernel release that goes with the kernel:
+
+```sh
+make run DISTRO=alpine                  # 4 MB; debian is 78 MB
+make run DISTRO=alpine DATA=data.img    # keep its changes in data.img
+```
+
 Or put the console on a TCP port and connect from any terminal:
 
 ```sh
@@ -39,8 +47,9 @@ socat -,raw,echo=0 TCP:127.0.0.1:2323
 
 From a shell, `unkernel_beam:start(#{console => stdio})` boots and blocks
 until the kernel stops or you quit. It also takes `memory_mib` (128 unless
-set; keep it a power of two, which erlang_wasm holds in one piece that
-compiled code reaches faster) and `cmdline` for extra kernel arguments.
+set, 512 with a distro; keep it a power of two, which erlang_wasm holds in
+one piece that compiled code reaches faster), `cmdline` for extra kernel
+arguments, and `distro`, `disks` and `data` for disks.
 
 ## Use it from Erlang
 
@@ -67,6 +76,7 @@ ok = unkernel_beam:stop(Vm).
 | `vm.connect(port)` | `connect/2,3`, then `uk_vsock` |
 | `vm.vsock.listen`, `vm.vsock.connect` | `vsock_listen/2`, `vsock_connect/2,3` |
 | `vm.mount(path, nodeFs(dir))` | `mount/3,4`, `unmount/2` |
+| `createKernel({ distro, disks })` | `boot/1` with `distro`, `disks`, `data` |
 
 The guides go through each one:
 
@@ -77,6 +87,8 @@ The guides go through each one:
   TCP ports in the guest.
 - [Share files](docs/sharing-files.md): a host directory in the guest, over
   9p.
+- [Boot a distro](docs/distros.md): Alpine or Debian, and a data disk that
+  keeps their changes.
 - [How it works](docs/how-it-works.md): the host, module by module.
 
 `rebar3 ex_doc` builds them with the API reference into `doc/`.
@@ -132,10 +144,11 @@ collection: the interpreter allocates about 1.2 GB a second.
 
 The base system that ships inside `unkernel.wasm`: busybox in an initramfs,
 one CPU, 128 MiB of memory, a console, vsock, and the host directories you
-share over 9p. Nothing else is attached: no disk, so no Alpine or Debian;
-no network; no display, input, sound or shared memory, each of which the
-kernel reports as absent at boot. The kernel's
-user-code JIT is off. erlang_wasm can compile and run the blocks it
+share over 9p. With `distro` it boots Alpine or Debian instead, from a
+read-only disk image under an overlay root, whose changes go to a data disk
+or to memory. Nothing else is attached: no network; no display, input,
+sound, shared memory, serial ports, USB, Bluetooth or camera, each of which
+the kernel reports as absent at boot. The kernel's user-code JIT is off. erlang_wasm can compile and run the blocks it
 generates, but it compiles a block only after the block has run 2^17 guest
 instructions, which takes close to a second here: a short shell loop gained
 nothing, and a long sort 1.45x.
@@ -149,13 +162,16 @@ starts.
 ## Test it
 
 ```sh
-rebar3 ct                                       # no kernel needed, seconds
-UNKERNEL_BOOT=1 rebar3 ct --suite uk_boot_SUITE # boots the kernel, minutes
+rebar3 ct                                           # no kernel needed, seconds
+UNKERNEL_BOOT=1 rebar3 ct --suite uk_boot_SUITE     # boots the kernel, minutes
+UNKERNEL_DISTRO=1 rebar3 ct --suite uk_distro_SUITE # boots Alpine twice, minutes
 ```
 
 The first run plays the guest's side of vsock, kwtty and 9p in the test
-itself. The second boots the kernel and drives it through the API; CI runs
-both.
+itself, and works the disk server on scratch files. The second boots the
+kernel and drives it through the API. The third boots Alpine on a data
+disk, then again on the same disk; it needs `make alpine`. CI runs all
+three.
 
 ## License
 
