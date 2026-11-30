@@ -65,12 +65,12 @@ jobs:
             priv/unkernel.version
           key: unkernel-${{ hashFiles('Makefile') }}
       - run: make fetch
-      - run: rebar3 ct --suite uk_boot_SUITE
+      - run: rebar3 ct --suite uk_boot_SUITE,uk_restore_SUITE
         env:
           UNKERNEL_BOOT: '1'
       - name: The guest's console
         if: failure()
-        run: find _build/test/logs -name console.log -exec tail -n 200 {} \;
+        run: find _build/test/logs -name 'console*.log' -exec tail -n 200 {} \;
 
   # Alpine from its image on a data disk, booted twice.
   distro:

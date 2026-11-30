@@ -29,6 +29,8 @@ it from Erlang the way the JavaScript SDK does from JavaScript.
 | `vm.mount(path, nodeFs(dir))` | `mount/3,4`, `unmount/2` |
 | `createKernel({ distro, disks })` | `boot/1` with `distro`, `disks`, `data` |
 | `createKernel({ net: directBackend() })` | `boot/1` with `net` |
+| `kernel.snapshot()` | `snapshot/2,3` |
+| `createKernel({ restore })` | `boot/1` with `restore` |
 
 Programs run through the guest's terminal server, kwtty, which the base
 system starts on vsock once it has booted; `exec/4` and the others wait for
@@ -42,8 +44,10 @@ it, five minutes unless you pass `timeout`. One machine runs per node.
 -export([exec/3, exec/4, spawn/1, spawn/4, connect/2, connect/3]).
 -export([vsock_listen/2, vsock_connect/2, vsock_connect/3]).
 -export([mount/3, mount/4, unmount/2]).
+-export([snapshot/2, snapshot/3]).
 
--export_type([vm/0, boot_opts/0, exec_opts/0, exec_result/0, spawn_opts/0]).
+-export_type([vm/0, boot_opts/0, exec_opts/0, exec_result/0, spawn_opts/0,
+              snapshot_opts/0]).
 
 -doc "A running machine: the `uk_vm` process.".
 -type vm() :: pid().
@@ -60,7 +64,13 @@ it, five minutes unless you pass `timeout`. One machine runs per node.
                                  | #{path := file:filename_all(),
                                      read_only => boolean()}],
                        data => file:filename_all(),
-                       net => boolean() | #{host_loopback => boolean()}}.
+                       net => boolean() | #{host_loopback => boolean()},
+                       restore => file:filename_all()}.
+
+-doc "What `snapshot/3` takes.".
+-type snapshot_opts() :: #{stop => boolean(),
+                           drop_caches => boolean(),
+                           timeout => timeout()}.
 
 -doc "What `exec/4` takes.".
 -type exec_opts() :: #{input => iodata(),
@@ -95,7 +105,7 @@ main() -> main([]).
 
 -doc """
 `main/0` with `boot/1` options from the command line, as `-s` passes them:
-`distro=alpine`, `data=PATH`, `net`.
+`distro=alpine`, `data=PATH`, `net`, `restore=PATH`.
 """.
 -spec main([atom()]) -> no_return().
 main(Args) -> halt_with(start(maps:merge(#{console => stdio}, cli_opts(Args)))).
@@ -135,6 +145,7 @@ cli_opt(["distro", Name]) ->
              end};
 cli_opt(["data", Path]) -> {data, Path};
 cli_opt(["net"]) -> {net, true};
+cli_opt(["restore", Path]) -> {restore, Path};
 cli_opt(Other) -> error({bad_argument, lists:join("=", Other)}).
 
 halt_with(Result) ->
@@ -165,12 +176,45 @@ stops. `Opts`:
   between boots; made from the kernel's template when it does not exist;
 - `net`: `true` to give the guest a network, which reaches what this node
   reaches; `#{host_loopback => true}` also makes the gateway, `10.0.2.2`,
-  the host's `127.0.0.1`. Off unless set.
+  the host's `127.0.0.1`. Off unless set;
+- `restore`: a file `snapshot/3` wrote; the machine starts where that one
+  was saved, with its options (`memory_mib`, `cmdline`, `vsock`, `distro`,
+  `disks`, `data`, `net`). One given beside it must say the same.
+  `{error, {restore, File, Why}}` when it cannot: another kernel build
+  (`another_kernel`), a disk written since (`{disk_changed, Path}`), an
+  option that differs (`{differs, Keys}`), or a file that is not a
+  snapshot.
 """.
 -spec boot(boot_opts()) -> {ok, vm()} | {error, term()}.
 boot(Opts) ->
     {ok, _} = application:ensure_all_started(wasm),
     uk_vm:start_link(Opts#{owner => self()}).
+
+-doc #{equiv => snapshot(Vm, File, #{})}.
+-spec snapshot(vm(), file:filename_all()) -> ok | {error, term()}.
+snapshot(Vm, File) -> snapshot(Vm, File, #{}).
+
+-doc """
+Save the running machine to `File`, for `boot/1` with `restore` to start
+from: what runs in it, what it holds in memory, its clock. The kernel parks
+every task at a point where all of its state is in memory, the host copies
+that memory but for its free pages, and the machine goes on. `Opts`:
+
+- `stop`: `true` to stop the machine at the snapshot, so that nothing runs
+  after it and its disks stay as the snapshot has them;
+- `drop_caches`: sync and drop the guest's file cache first, for a smaller
+  file; as `stop` unless set;
+- `timeout`: how long to wait for every task to park, 60 s unless set.
+
+A restore needs the disks as they were: a data disk the machine writes
+after a snapshot without `stop` makes that snapshot one it refuses. Open
+connections do not survive a restore. Errors: `{mounted, Paths}` while a
+host directory is mounted (unmount it first); `{not_parked, Task}` when a
+task did not park in time, `{busy, What}` when packets were in flight for
+the guest, both worth trying again; `timeout`; `in_progress`.
+""".
+-spec snapshot(vm(), file:filename_all(), snapshot_opts()) -> ok | {error, term()}.
+snapshot(Vm, File, Opts) -> uk_vm:snapshot(Vm, File, Opts).
 
 -doc "Stop the machine at once.".
 -spec stop(vm()) -> ok.

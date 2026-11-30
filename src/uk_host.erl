@@ -31,6 +31,7 @@ not answer the wrong number of values.
 
 %% Linux errno values the block driver hands back, negated.
 -define(EIO, 5).
+-define(EBUSY, 16).
 -define(ENODEV, 19).
 -define(EROFS, 30).
 -define(EOPNOTSUPP, 95).
@@ -40,6 +41,9 @@ not answer the wrong number of values.
 -define(BLOCK_WRITE, 1).
 -define(BLOCK_FLUSH, 2).
 -define(BLOCK_MAX_SEGS, 128).
+
+%% The page the kernel's free map counts in.
+-define(PAGE, 4096).
 
 -define(EVENTTYPE_CLOCK, 0).
 -define(EVENTTYPE_FD_READ, 1).
@@ -56,6 +60,8 @@ imports(#module{imports = Imports} = Mod, Opts) ->
 
 host(<<"wasi_snapshot_preview1">>, Name, _Results, Args) ->
     wasi(Name, Args);
+host(<<"unkernel">>, <<"wasm_snapshot_point">>, _, _) ->
+    fun snapshot_point/2;
 host(<<"unkernel">>, <<"wasm_switch_to">>, _, _) ->
     fun switch_to/2;
 host(<<"unkernel">>, <<"wasm_driver_console_size">>, _, _) ->
@@ -134,6 +140,74 @@ host(<<"unkernel">>, <<"wasm_driver_block_reap">>, _, _) ->
 host(<<"unkernel">>, Name, Results, _) ->
     Value = absent(Name),
     fun(_Ctx, _Args) -> {ok, [Value || _ <- Results]} end.
+
+%%% ----------------------------------------------------------- snapshots ---
+
+%% `wasm_snapshot_point(result, blocker, free_map, free_bits)', at the end of
+%% a park cycle that a snapshot asked for. With result 0 every task is
+%% parked and nothing else runs: this task copies the memory, but for the
+%% pages the kernel marks free in its map (one bit a page, the lowest bit
+%% first). With `stop', it never returns, so no task runs past the copy.
+%% Otherwise the cycle failed, `blocker' naming the task that did not park.
+snapshot_point(Ctx, [Result, Blocker, FreeMap, FreeBits]) ->
+    case s32(Result) of
+        0 ->
+            case uk_vm:snapshot_point() of
+                busy ->
+                    {ok, [-?EBUSY]};
+                {ok, _Stop} ->
+                    {Bytes, Pages} = snapshot_pages(Ctx, FreeMap, FreeBits),
+                    case uk_vm:snapshot_taken(Bytes, Pages, clock_ns(1)) of
+                        stop -> receive after infinity -> ok end;
+                        continue -> {ok, [0]}
+                    end
+            end;
+        Err ->
+            uk_vm:snapshot_failed(-Err, cstr(Ctx, Blocker, 64)),
+            {ok, [0]}
+    end.
+
+snapshot_pages(Ctx, FreeMap, FreeBits) ->
+    {ok, WasmPages} = wasm:memory_size(Ctx),
+    Bytes = WasmPages * 65536,
+    Pages = Bytes div ?PAGE,
+    Bits = min(FreeBits, Pages),
+    Map = case Bits of
+              0 -> <<>>;
+              _ -> read(Ctx, FreeMap, (Bits + 7) div 8)
+          end,
+    {Bytes, [{P * ?PAGE, read(Ctx, P * ?PAGE, (Q - P) * ?PAGE)}
+             || {P, Q} <- used_runs(Map, Bits, Pages)]}.
+
+%% The runs `{First, End}' of pages not marked free; past the map's `Bits'
+%% pages, every page counts as used.
+used_runs(Map, Bits, Pages) ->
+    Free = [B band (1 bsl I) =/= 0 || <<B>> <= Map, I <- lists:seq(0, 7)],
+    runs(lists:sublist(Free, Bits) ++ lists:duplicate(Pages - Bits, false), 0, none, []).
+
+runs([], _P, none, Acc) -> lists:reverse(Acc);
+runs([], P, Start, Acc) -> lists:reverse([{Start, P} | Acc]);
+runs([true | T], P, none, Acc) -> runs(T, P + 1, none, Acc);
+runs([true | T], P, Start, Acc) -> runs(T, P + 1, none, [{Start, P} | Acc]);
+runs([false | T], P, none, Acc) -> runs(T, P + 1, P, Acc);
+runs([false | T], P, Start, Acc) -> runs(T, P + 1, Start, Acc).
+
+read(Ctx, Addr, Len) ->
+    {ok, Bin} = wasm:read_memory(Ctx, Addr, Len),
+    Bin.
+
+%% A C string of at most `Max' bytes, or nothing.
+cstr(_Ctx, 0, _Max) ->
+    <<>>;
+cstr(Ctx, Addr, Max) ->
+    case wasm:read_memory(Ctx, Addr, Max) of
+        {ok, B} -> hd(binary:split(B, <<0>>));
+        _ -> <<>>
+    end.
+
+s32(V) ->
+    <<S:32/signed>> = <<V:32>>,
+    S.
 
 %%% -------------------------------------------------------------- block ---
 
@@ -461,7 +535,6 @@ results(#module{types = Types}, T) ->
     Rs.
 
 %% What each device answers when it is not there, as the SDK's host does.
-absent(<<"wasm_snapshot_point">>) -> -16;
 absent(<<"wasm_driver_virtio_init">>) -> 0;
 absent(<<"kw_host_jit_caps">>) -> 0;
 absent(<<"kw_host_jit_compile">>) -> -1;
