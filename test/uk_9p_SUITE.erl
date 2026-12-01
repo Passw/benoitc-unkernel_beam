@@ -13,7 +13,8 @@ and reads the replies, on a scratch directory.
          guest_link_is_not_followed/1, swapped_directory_is_not_followed/1,
          read_only_refuses_changes/1, attach_rules/1, rename_and_unlink/1,
          setattr_does_not_follow_a_link/1, truncate_uses_the_open_file/1,
-         swapped_directory_is_not_listed/1]).
+         swapped_directory_is_not_listed/1, session_survives_a_restore/1,
+         busy_session_is_not_saved/1]).
 
 -define(Rlerror, 7).
 -define(Tlopen, 12).
@@ -38,13 +39,15 @@ and reads the replies, on a scratch directory.
 -define(EINVAL, 22).
 -define(EROFS, 30).
 -define(EOPNOTSUPP, 95).
+-define(ESTALE, 116).
 
 all() ->
     [attach_walk_getattr, create_write_read, readdir_lists_names,
      guest_link_is_not_followed, swapped_directory_is_not_followed,
      read_only_refuses_changes, attach_rules, rename_and_unlink,
      setattr_does_not_follow_a_link, truncate_uses_the_open_file,
-     swapped_directory_is_not_listed].
+     swapped_directory_is_not_listed, session_survives_a_restore,
+     busy_session_is_not_saved].
 
 init_per_testcase(_, Config) ->
     Root = filename:join(?config(priv_dir, Config), integer_to_list(erlang:unique_integer([positive]))),
@@ -206,6 +209,49 @@ swapped_directory_is_not_listed(Config) ->
     ok = file:del_dir(D),
     ok = file:make_symlink(Outside, D),
     {error, ?ENOTDIR} = rpc(C, ?Treaddir, <<1:32/little, 0:64, 4096:32/little>>).
+
+%% A snapshot keeps a mounted share. A new host serves it again on the
+%% connection the guest kept: a fid open before reads on, and one whose file
+%% was replaced meanwhile answers ESTALE. A share whose directory is gone
+%% is not served.
+session_survives_a_restore(Config) ->
+    Share = share(Config),
+    ok = file:write_file(filename:join(Share, "kept.txt"), <<"kept">>),
+    ok = file:write_file(filename:join(Share, "swapped.txt"), <<"old">>),
+    C = mount(Config, false),
+    {ok, _} = walk(C, 0, 1, [<<"kept.txt">>]),
+    {ok, _} = rpc(C, ?Tlopen, <<1:32/little, 0:32>>),
+    {ok, _} = walk(C, 0, 2, [<<"swapped.txt">>]),
+    {ok, _} = rpc(C, ?Tlopen, <<2:32/little, 0:32>>),
+    {ok, Saved} = uk_9p:snapshot(?config(p9, Config)),
+    #{sessions := [#{fids := Fids, conn := #{local_port := 564, peer_port := 1000}}]} = Saved,
+    3 = length(Fids),
+    %% The old host is gone, and the guest's file was replaced.
+    [begin unlink(P), exit(P, kill) end || P <- [?config(p9, Config), ?config(vsock, Config)]],
+    ok = file:delete(filename:join(Share, "swapped.txt")),
+    ok = file:write_file(filename:join(Share, "swapped.txt"), <<"new">>),
+    Self = self(),
+    {ok, V2} = uk_vsock:start_link(fun(P) -> Self ! {to_guest, P} end),
+    {ok, P2} = uk_9p:start_link(V2),
+    {ok, [{564, 1000}]} = uk_9p:restore(P2, Saved),
+    C2 = {V2, 1000},
+    {ok, <<4:32/little, "kept">>} = rpc(C2, ?Tread, <<1:32/little, 0:64, 64:32/little>>),
+    {error, ?ESTALE} = rpc(C2, ?Tread, <<2:32/little, 0:64, 64:32/little>>),
+    {ok, <<>>} = rpc(C2, ?Tclunk, <<2:32/little>>),
+    {ok, <<1:16/little, _:13/binary>>} = walk(C2, 0, 3, [<<"swapped.txt">>]),
+    [<<"/mnt/t">>] = uk_9p:exports(P2),
+    {ok, V3} = uk_vsock:start_link(fun(_) -> ok end),
+    {ok, P3} = uk_9p:start_link(V3),
+    ok = file:rename(Share, Share ++ ".away"),
+    Missing = iolist_to_binary(filename:absname(Share)),
+    {error, {share_missing, Missing}} = uk_9p:restore(P3, Saved).
+
+%% Half a request in hand is not a state to save.
+busy_session_is_not_saved(Config) ->
+    {V, Port} = mount(Config, false),
+    guest(V, Port, 5, <<64:32/little, ?Twalk>>),
+    timer:sleep(100),
+    {error, busy} = uk_9p:snapshot(?config(p9, Config)).
 
 %%% ------------------------------------------------------------- helpers ---
 

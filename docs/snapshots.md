@@ -78,15 +78,19 @@ data disk.
 - A snapshot restores only on the kernel build that took it, and answers
   `{error, {restore, File, another_kernel}}` on any other. Take new ones
   after `make` fetches a new kernel.
-- Connections do not survive. The guest's TCP connections are reset, and
-  so are its vsock connections and any `exec` that was running. Programs
-  that listen go on listening.
-- A snapshot is refused while a host directory is mounted,
-  `{error, {mounted, Paths}}`. Unmount it first, and mount it again after
-  the restore.
-- `{error, {not_parked, Task}}` means a task did not reach its park point
-  in time, and `{error, {busy, What}}` that packets were on their way to
-  the guest. Try again.
+- Host directories you mounted stay mounted. A restore serves each one
+  again from the same host directory, and a guest program that had one of
+  its files open goes on reading it. A file that is gone or was replaced
+  meanwhile answers "Stale file handle" in the guest. The restore answers
+  `{error, {restore, File, {share_missing, Dir}}}` when the directory
+  itself is gone.
+- Other connections do not survive. The guest's TCP connections are
+  reset, and so are its other vsock connections and any `exec` that was
+  running. Programs that listen go on listening.
+- A snapshot waits for a moment when nothing is on its way to the guest
+  and every task parks, trying again every 100 ms until `timeout`, 60 s
+  unless you set it. `{error, {busy, What}}` or `{error, {not_parked,
+  Task}}` say what kept it from one.
 - `drop_caches` syncs and drops the guest's file cache first, for a
   smaller file. It is on with `stop`, unless you set it.
 - The file holds the guest's memory, with everything the guest kept in

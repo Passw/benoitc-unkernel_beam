@@ -33,6 +33,7 @@ has room for all of it.
 -export([connect/2, connect/3, listen/2, listen/3, unlisten/1, send/2, recv/2,
          shutdown/1, close/1, setopts/2, unrecv/2, controlling_process/2]).
 -export([from_guest/2, device_ready/3]).
+-export([snapshot_state/1, adopt/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -export_type([conn/0, listener/0]).
@@ -177,6 +178,23 @@ from_guest(Vsock, Packet) -> gen_server:cast(Vsock, {from_guest, Packet}).
 -doc "The guest's driver is up: its CID and the largest packet it receives.".
 device_ready(Vsock, Cid, RxMax) -> gen_server:cast(Vsock, {ready, Cid, RxMax}).
 
+-doc """
+What a host restored from a snapshot needs to go on with this connection:
+its ports and the counters each side keeps of what it sent and read. Only
+for a connection with nothing in flight, established, nothing queued
+either way and no shutdown begun; `{error, busy}` otherwise.
+""".
+-spec snapshot_state(conn()) -> {ok, map()} | {error, busy | closed}.
+snapshot_state({uk_vsock, Pid, Ref}) -> call(Pid, {snapshot_state, Ref}).
+
+-doc """
+Go on with a connection a snapshot saved (`snapshot_state/1`), owned by
+`Owner` and active. The restored guest kept it, so nothing is sent: both
+sides take up where they were.
+""".
+-spec adopt(pid(), map(), pid()) -> {ok, conn()} | {error, eaddrinuse | closed}.
+adopt(Vsock, State, Owner) -> call(Vsock, {adopt, State, Owner}).
+
 call(Pid, Msg) ->
     try gen_server:call(Pid, Msg, infinity)
     catch exit:{Why, _} when Why =:= noproc; Why =:= normal; Why =:= shutdown;
@@ -214,6 +232,21 @@ handle_call({Op, Ref, _} = Req, From, St) when Op =:= send; Op =:= recv;
                                                Op =:= setopts; Op =:= unrecv;
                                                Op =:= controlling_process ->
     with_conn(Ref, St, fun(C) -> conn_call(Req, From, C, St) end);
+handle_call({snapshot_state, Ref}, _From, St) ->
+    with_conn(Ref, St, fun(C) -> {reply, quiet_state(C), St} end);
+handle_call({adopt, #{local_port := L, peer_port := R} = S, Owner}, _From,
+            #st{ports = Ps} = St) ->
+    case maps:is_key({L, R}, Ps) of
+        true ->
+            {reply, {error, eaddrinuse}, St};
+        false ->
+            C = #c{ref = make_ref(), key = {L, R}, state = established, owner = Owner,
+                   mon = monitor(process, Owner), active = true,
+                   rx_cnt = maps:get(rx_cnt, S), fwd_cnt = maps:get(fwd_cnt, S),
+                   sent_fwd = maps:get(sent_fwd, S), peer_buf = maps:get(peer_buf, S),
+                   peer_fwd = maps:get(peer_fwd, S), tx_cnt = maps:get(tx_cnt, S)},
+            {reply, {ok, handle(C)}, put_conn(C, St)}
+    end;
 handle_call({Op, Ref}, _From, St) when Op =:= shutdown; Op =:= close ->
     with_conn(Ref, St, fun(C) ->
         C1 = case Op of
@@ -607,6 +640,22 @@ owner_down(Mon, #st{conns = Cs, listeners = Ls} = St) ->
     end.
 
 %%% ------------------------------------------------------------- helpers ---
+
+quiet_state(#c{state = established, rx_bytes = 0, recv_from = undefined,
+               shut_wanted = 0, shut_sent = 0, peer_shut_send = false,
+               peer_shut_rcv = false, credit_asked = false, tx = Tx,
+               key = {Local, Remote}} = C) ->
+    case queue:is_empty(Tx) of
+        true ->
+            {ok, #{local_port => Local, peer_port => Remote,
+                   rx_cnt => C#c.rx_cnt, fwd_cnt => C#c.fwd_cnt, sent_fwd => C#c.sent_fwd,
+                   peer_buf => C#c.peer_buf, peer_fwd => C#c.peer_fwd,
+                   tx_cnt => C#c.tx_cnt}};
+        false ->
+            {error, busy}
+    end;
+quiet_state(_) ->
+    {error, busy}.
 
 with_conn(Ref, #st{conns = Cs} = St, Fun) ->
     case maps:find(Ref, Cs) of

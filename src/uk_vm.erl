@@ -44,6 +44,8 @@ One machine runs per node: the process is registered as `uk_vm`.
 %% the file caches first.
 -define(IRQ_SNAPSHOT, (1 bsl 8)).
 -define(IRQ_DROP_CACHES, (1 bsl 11)).
+-define(SNAPSHOT_TIMEOUT, 60000).
+-define(SNAPSHOT_RETRY, 100).
 -define(ENODEV, -19).
 -define(PAGE, 4096).
 
@@ -102,14 +104,39 @@ Save the machine to `File` (`unkernel_beam:snapshot/3`). The kernel parks
 every task, and the host copies the guest's memory at that point.
 """.
 snapshot(Vm, File, Opts) ->
+    Deadline = case maps:get(timeout, Opts, ?SNAPSHOT_TIMEOUT) of
+                   infinity -> infinity;
+                   Ms -> erlang:monotonic_time(millisecond) + Ms
+               end,
+    snapshot_until(Vm, File, Opts, Deadline).
+
+%% A refusal that says to try again, packets on their way to the guest or a
+%% task that did not park in time, is tried again until the time runs out.
+snapshot_until(Vm, File, Opts, Deadline) ->
     Ref = monitor(process, Vm),
-    R = gen_server:call(Vm, {snapshot, File, Opts}, infinity),
-    %% With `stop', the answer comes once the machine is gone.
+    R = gen_server:call(Vm, {snapshot, File, Opts#{timeout => left(Deadline)}}, infinity),
     case {R, maps:get(stop, Opts, false)} of
-        {ok, true} -> receive {'DOWN', Ref, process, _, _} -> ok end;
-        _ -> demonitor(Ref, [flush])
-    end,
-    R.
+        %% With `stop', the answer comes once the machine is gone.
+        {ok, true} ->
+            receive {'DOWN', Ref, process, _, _} -> ok end,
+            R;
+        {{error, {Why, _}}, _} when Why =:= busy; Why =:= not_parked ->
+            demonitor(Ref, [flush]),
+            case left(Deadline) of
+                T when T =:= infinity; T > ?SNAPSHOT_RETRY ->
+                    timer:sleep(?SNAPSHOT_RETRY),
+                    snapshot_until(Vm, File, Opts, Deadline);
+                _ ->
+                    R
+            end;
+        _ ->
+            demonitor(Ref, [flush]),
+            R
+    end.
+
+left(infinity) -> infinity;
+left(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
+
 
 %% The calls below are made from task processes, inside host functions.
 
@@ -236,6 +263,17 @@ start(Opts) ->
                 undefined -> undefined;
                 _ -> {ok, P9} = uk_9p:start_link(Vsock), P9
             end,
+    %% The shares, served again before the kernel runs, on the connections
+    %% the restored guest keeps.
+    Keep = case Restore of
+               {File, #{ninep := #{} = Saved}} when Ninep =/= undefined ->
+                   case uk_9p:restore(Ninep, Saved) of
+                       {ok, K} -> K;
+                       {error, Why} -> throw({stop, {restore, File, Why}})
+                   end;
+               _ ->
+                   []
+           end,
     Net = case maps:get(net, Machine) of
               false ->
                   undefined;
@@ -267,7 +305,8 @@ start(Opts) ->
     persistent_term:put({?MODULE, context}, #{inst => Inst, irq_addr => IrqAddr,
                                                console => Console, t0 => T0,
                                                vsock => Vsock, disks => Disks,
-                                               net => Net, mac => ?MAC}),
+                                               net => Net, mac => ?MAC,
+                                               vsock_keep => Keep}),
     %% A restored kernel enters at `kw_resume': its idle task, on a fresh
     %% stack, resumes the parked tasks, each on a fresh stack too.
     Entry = case Restore of
@@ -375,7 +414,7 @@ handle_call({snapshot, File, Opts}, From, St) ->
                                          false -> 0
                                      end,
             Ref = make_ref(),
-            Timer = case maps:get(timeout, Opts, 60000) of
+            Timer = case maps:get(timeout, Opts, ?SNAPSHOT_TIMEOUT) of
                         infinity -> undefined;
                         Ms -> erlang:send_after(Ms, self(), {snapshot_timeout, Ref})
                     end,
@@ -385,20 +424,27 @@ handle_call({snapshot, File, Opts}, From, St) ->
         Why ->
             {reply, {error, Why}, St}
     end;
-%% Every task is parked and nothing runs: the disks are sealed now, before
-%% the task copies the memory. A packet queued for the guest would be lost
-%% with the host's end of its device, so the snapshot is refused then, and
-%% the kernel resumes everything.
+%% Every task is parked and nothing runs: the shares' sessions are saved and
+%% the disks sealed now, before the task copies the memory. A packet queued
+%% for the guest would be lost with the host's end of its device, and so
+%% would a 9p request in hand: the snapshot is refused then, and the kernel
+%% resumes everything.
 handle_call(snapshot_point, _From, #st{snapshot = undefined} = St) ->
     {reply, busy, St};
 handle_call(snapshot_point, _From, #st{snapshot = S, net_rx = NQ, vsock_rx = VQ} = St) ->
     case [network_frames || not queue:is_empty(NQ)] ++ [vsock_packets || not queue:is_empty(VQ)] of
         [] ->
-            case seal(St) of
-                {ok, Ids} ->
-                    {reply, {ok, maps:get(stop, S)}, St#st{snapshot = S#{disks => Ids}}};
-                {error, Why} ->
-                    {reply, busy, finish_snapshot({error, {disk, Why}}, St)}
+            case ninep_snapshot(St) of
+                busy ->
+                    {reply, busy, finish_snapshot({error, {busy, [shares]}}, St)};
+                Ninep ->
+                    case seal(St) of
+                        {ok, Ids} ->
+                            {reply, {ok, maps:get(stop, S)},
+                             St#st{snapshot = S#{disks => Ids, ninep => Ninep}}};
+                        {error, Why} ->
+                            {reply, busy, finish_snapshot({error, {disk, Why}}, St)}
+                    end
             end;
         Queued ->
             {reply, busy, finish_snapshot({error, {busy, Queued}}, St)}
@@ -408,7 +454,8 @@ handle_call({snapshot_taken, Bytes, Pages, Ns}, _From,
     Snap = #{version => 1, kernel => St#st.kernel, memory_bytes => Bytes,
              monotonic_ns => Ns, console => {St#st.cols, St#st.rows},
              input => St#st.input, vsock => St#st.vsock_dev,
-             machine => St#st.machine, disks => Ids, pages => Pages},
+             machine => St#st.machine, disks => Ids, pages => Pages,
+             ninep => maps:get(ninep, St#st.snapshot)},
     case Stop of
         %% Nothing runs after the copy: the task waits for good, and the
         %% machine stops once the file is written. Should that fail, it goes
@@ -624,14 +671,15 @@ snapshot_refusal(#st{snapshot = #{}}) ->
     in_progress;
 snapshot_refusal(#st{resumable = false}) ->
     kernel_cannot_resume;
-snapshot_refusal(#st{ninep = undefined}) ->
+snapshot_refusal(_) ->
+    none.
+
+ninep_snapshot(#st{ninep = undefined}) ->
     none;
-%% A restored kernel resets its vsock connections, and a 9p mount rides on
-%% one: it would be dead in the restored machine.
-snapshot_refusal(#st{ninep = P9}) ->
-    case uk_9p:exports(P9) of
-        [] -> none;
-        Paths -> {mounted, Paths}
+ninep_snapshot(#st{ninep = P9}) ->
+    case uk_9p:snapshot(P9) of
+        {ok, N} -> N;
+        {error, busy} -> busy
     end.
 
 seal(#st{block = undefined}) -> {ok, []};

@@ -181,9 +181,9 @@ stops. `Opts`:
   was saved, with its options (`memory_mib`, `cmdline`, `vsock`, `distro`,
   `disks`, `data`, `net`). One given beside it must say the same.
   `{error, {restore, File, Why}}` when it cannot: another kernel build
-  (`another_kernel`), a disk written since (`{disk_changed, Path}`), an
-  option that differs (`{differs, Keys}`), or a file that is not a
-  snapshot.
+  (`another_kernel`), a disk written since (`{disk_changed, Path}`), a
+  shared directory that is gone (`{share_missing, Dir}`), an option that
+  differs (`{differs, Keys}`), or a file that is not a snapshot.
 """.
 -spec boot(boot_opts()) -> {ok, vm()} | {error, term()}.
 boot(Opts) ->
@@ -207,11 +207,14 @@ that memory but for its free pages, and the machine goes on. `Opts`:
 - `timeout`: how long to wait for every task to park, 60 s unless set.
 
 A restore needs the disks as they were: a data disk the machine writes
-after a snapshot without `stop` makes that snapshot one it refuses. Open
-connections do not survive a restore. Errors: `{mounted, Paths}` while a
-host directory is mounted (unmount it first); `{not_parked, Task}` when a
-task did not park in time, `{busy, What}` when packets were in flight for
-the guest, both worth trying again; `timeout`; `in_progress`.
+after a snapshot without `stop` makes that snapshot one it refuses. Host
+directories mounted with `mount/3,4` stay mounted, and a restore serves
+them again from the same host directories; other connections do not
+survive it. A task that does not park in time (`{not_parked, Task}`) or
+packets still on their way to the guest (`{busy, What}`) make the kernel
+resume everything, and the snapshot is tried again every 100 ms until
+`timeout`; one of them is the error when it runs out. Other errors:
+`timeout`, `in_progress`.
 """.
 -spec snapshot(vm(), file:filename_all(), snapshot_opts()) -> ok | {error, term()}.
 snapshot(Vm, File, Opts) -> uk_vm:snapshot(Vm, File, Opts).

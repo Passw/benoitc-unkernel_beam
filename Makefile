@@ -24,7 +24,7 @@ priv/unkernel.version: FORCE
 
 # The kernel's compiled code, built ahead of time from the functions a boot to
 # the prompt spends its time in (`priv/unkernel.hot'), which `uk_vm' loads
-# while it starts the kernel. A few minutes and 6 GB of memory; without it
+# while it starts the kernel. A few minutes and 7 GB of memory; without it
 # the kernel boots interpreted. A unit fits one erlang_wasm
 # release, so the script runs again when `rebar.lock' changes and builds the
 # unit again if it was made for another release: the new release would refuse

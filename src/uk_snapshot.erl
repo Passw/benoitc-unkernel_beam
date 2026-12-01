@@ -9,12 +9,14 @@ memory, leaving out the pages the kernel reports free. A restore writes it
 into a fresh instance of the same kernel build and enters the kernel at
 `kw_resume` instead of `_start` (`uk_vm`). Disks are not in the file: it
 records what each one was (`uk_block:identity/1`), and a restore refuses a
-disk that changed since.
+disk that changed since. Nor are the shared directories: it records each
+share and its 9p session (`uk_9p:snapshot/1`), which a restore serves again
+from the same host directory.
 
 The file is `UKSNAP1` and a newline, then the snapshot as an Erlang term,
 compressed. A snapshot is guest state laid into a live kernel, so whoever
-can write the file decides what the restored machine believes: keep it
-where you keep the kernel. Every field is checked on the way in, and every
+can write the file decides what the restored machine believes, and which
+host directories it shares again: keep it where you keep the kernel. Every field is checked on the way in, and every
 page must lie inside the memory, but that is containment, not
 authentication.
 """.
@@ -43,7 +45,10 @@ authentication.
           machine := map(),
           disks := [map()],
           %% The memory, but for the free pages: runs of whole 4 KiB pages.
-          pages := [{non_neg_integer(), binary()}]}.
+          pages := [{non_neg_integer(), binary()}],
+          %% The shares and their 9p sessions, when there is a 9p server;
+          %% absent from files written before shares were kept.
+          ninep => none | map()}.
 
 -doc "Write `Snap` to `Path`, through a temporary name, so no reader sees half of it.".
 -spec save(snapshot(), file:filename_all()) -> ok | {error, term()}.
@@ -101,9 +106,10 @@ check(#{version := ?VERSION, kernel := K, memory_bytes := M, monotonic_ns := Mon
         pages := Ps} = S)
   when is_binary(K), byte_size(K) =:= 32, is_integer(M), M > 0, M rem ?WASM_PAGE =:= 0,
        is_integer(Mono), Mono >= 0, is_integer(C), C > 0, is_integer(R), R > 0,
-       is_binary(I), is_list(Ds), is_list(Ps), map_size(S) =:= 10 ->
+       is_binary(I), is_list(Ds), is_list(Ps),
+       map_size(S) =:= 10 orelse (map_size(S) =:= 11 andalso is_map_key(ninep, S)) ->
     case vsock_ok(V) andalso machine_ok(Mach) andalso lists:all(fun disk_ok/1, Ds)
-        andalso pages_ok(Ps, 0, M) of
+        andalso pages_ok(Ps, 0, M) andalso ninep_ok(maps:get(ninep, S, none)) of
         true -> {ok, S};
         false -> {error, corrupt}
     end;
@@ -153,6 +159,50 @@ disk_ok(_) ->
 generation_ok(none) -> true;
 generation_ok({Uid, N}) -> is_binary(Uid) andalso is_integer(N) andalso N >= 0;
 generation_ok(_) -> false.
+
+ninep_ok(none) ->
+    true;
+ninep_ok(#{next := N, exports := Xs, sessions := Ss} = M)
+  when map_size(M) =:= 3, is_integer(N), N > 0, is_list(Xs), is_list(Ss) ->
+    lists:all(fun export_ok/1, Xs) andalso lists:all(fun session_ok/1, Ss);
+ninep_ok(_) ->
+    false.
+
+export_ok(#{name := Nm, root := R, read_only := RO, path := P} = E) ->
+    map_size(E) =:= 4 andalso is_binary(Nm) andalso is_binary(R) andalso is_boolean(RO)
+        andalso is_binary(P);
+export_ok(_) ->
+    false.
+
+session_ok(#{name := Nm, msize := M, conn := C, fids := Fs} = S) ->
+    map_size(S) =:= 4 andalso is_binary(Nm) andalso is_integer(M) andalso M > 0
+        andalso conn_ok(C) andalso is_list(Fs) andalso lists:all(fun fid_ok/1, Fs);
+session_ok(_) ->
+    false.
+
+conn_ok(#{local_port := _, peer_port := _, rx_cnt := _, fwd_cnt := _, sent_fwd := _,
+          peer_buf := _, peer_fwd := _, tx_cnt := _} = C) ->
+    map_size(C) =:= 8 andalso
+        lists:all(fun(V) -> is_integer(V) andalso V >= 0 andalso V =< 16#FFFFFFFF end,
+                  maps:values(C));
+conn_ok(_) ->
+    false.
+
+%% A fid's path is names under the share, one at a time, as a walk takes
+%% them: none of them may lead out of it.
+fid_ok({N, Path, Type, Open, Ino}) ->
+    is_integer(N) andalso N >= 0 andalso is_list(Path) andalso lists:all(fun name_ok/1, Path)
+        andalso lists:member(Type, [dir, file, symlink])
+        andalso (Open =:= none orelse Open =:= stale orelse is_integer(Open))
+        andalso (Ino =:= none orelse is_integer(Ino));
+fid_ok(_) ->
+    false.
+
+name_ok(Name) when is_binary(Name), Name =/= <<>>, Name =/= <<".">>, Name =/= <<"..">>,
+                   byte_size(Name) =< 255 ->
+    binary:match(Name, [<<"/">>, <<0>>]) =:= nomatch;
+name_ok(_) ->
+    false.
 
 %% Whole pages, in order, not overlapping, inside the memory.
 pages_ok([{Off, Bin} | Rest], Min, M)
