@@ -14,13 +14,13 @@ sets it.
 
 -export([all/0, suite/0, init_per_suite/1, end_per_suite/1]).
 -export([boots_alpine/1, distro_disk_is_read_only/1, data_disk_keeps_changes/1,
-         restore_needs_the_data_disk_as_it_was/1]).
+         restore_needs_the_data_disk_as_it_was/1, prepared_once_restores_many_times/1]).
 
 suite() -> [{timetrap, {minutes, 40}}].
 
 all() ->
     [boots_alpine, distro_disk_is_read_only, data_disk_keeps_changes,
-     restore_needs_the_data_disk_as_it_was].
+     restore_needs_the_data_disk_as_it_was, prepared_once_restores_many_times].
 
 init_per_suite(Config) ->
     Priv = code:priv_dir(unkernel_beam),
@@ -93,13 +93,39 @@ restore_needs_the_data_disk_as_it_was(Config) ->
     Changed = unicode:characters_to_binary(filename:absname(Data)),
     {error, {restore, File, {disk_changed, Changed}}} = unkernel_beam:boot(#{restore => File}).
 
+%% A machine prepared once, without a data disk: what it installs lives in
+%% the overlay in its memory, so in the snapshot, and every restore of the
+%% file has it. Installed here by hand, as `apk' would, with no network.
+prepared_once_restores_many_times(Config) ->
+    File = filename:join(?config(priv_dir, Config), "prepared.snap"),
+    Vm = start(Config, #{distro => alpine}, "console-5.log"),
+    {ok, #{exit_code := 0}} =
+        unkernel_beam:exec(Vm, "sh", ["-c", "printf '#!/bin/sh\\necho prepared\\n' "
+                                            "> /usr/local/bin/hello && "
+                                            "chmod +x /usr/local/bin/hello && adduser -D worker"],
+                           #{user => 0}),
+    ok = unkernel_beam:snapshot(Vm, File, #{stop => true}),
+    [begin
+         Vm2 = restore(Config, File, "console-6-" ++ integer_to_list(N) ++ ".log"),
+         try
+             {ok, #{stdout := <<"prepared\n">>}} =
+                 unkernel_beam:exec(Vm2, "/usr/local/bin/hello", []),
+             {ok, #{stdout := <<"worker\n">>}} = unkernel_beam:exec(Vm2, "id", ["-un", "worker"])
+         after
+             unkernel_beam:stop(Vm2)
+         end
+     end || N <- [1, 2]].
+
 %%% ------------------------------------------------------------- helpers ---
 
 boot(Config, Data, LogName) ->
+    start(Config, #{distro => alpine, data => Data}, LogName).
+
+start(Config, Opts, LogName) ->
     Log = filename:join(?config(priv_dir, Config), LogName),
     Writer = spawn(fun() -> {ok, F} = file:open(Log, [write, raw, binary]),
                             console_log(F) end),
-    {ok, Vm} = unkernel_beam:boot(#{distro => alpine, data => Data, output => Writer}),
+    {ok, Vm} = unkernel_beam:boot(Opts#{output => Writer}),
     unlink(Vm),
     ct:pal("console: ~s", [Log]),
     %% The first program waits for Alpine to boot.
