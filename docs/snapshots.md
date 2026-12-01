@@ -87,9 +87,10 @@ data disk.
 - Other connections do not survive. The guest's TCP connections are
   reset, and so are its other vsock connections and any `exec` that was
   running. Programs that listen go on listening.
-- `{error, {not_parked, Task}}` means a task did not reach its park point
-  in time, and `{error, {busy, What}}` that packets were on their way to
-  the guest. Try again.
+- A snapshot waits for a moment when nothing is on its way to the guest
+  and every task parks, trying again every 100 ms until `timeout`, 60 s
+  unless you set it. `{error, {busy, What}}` or `{error, {not_parked,
+  Task}}` say what kept it from one.
 - `drop_caches` syncs and drops the guest's file cache first, for a
   smaller file. It is on with `stop`, unless you set it.
 - The file holds the guest's memory, with everything the guest kept in

@@ -210,9 +210,11 @@ A restore needs the disks as they were: a data disk the machine writes
 after a snapshot without `stop` makes that snapshot one it refuses. Host
 directories mounted with `mount/3,4` stay mounted, and a restore serves
 them again from the same host directories; other connections do not
-survive it. Errors: `{not_parked, Task}` when a task did not park in
-time, `{busy, What}` when packets were in flight for the guest, both worth
-trying again; `timeout`; `in_progress`.
+survive it. A task that does not park in time (`{not_parked, Task}`) or
+packets still on their way to the guest (`{busy, What}`) make the kernel
+resume everything, and the snapshot is tried again every 100 ms until
+`timeout`; one of them is the error when it runs out. Other errors:
+`timeout`, `in_progress`.
 """.
 -spec snapshot(vm(), file:filename_all(), snapshot_opts()) -> ok | {error, term()}.
 snapshot(Vm, File, Opts) -> uk_vm:snapshot(Vm, File, Opts).

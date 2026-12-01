@@ -44,6 +44,8 @@ One machine runs per node: the process is registered as `uk_vm`.
 %% the file caches first.
 -define(IRQ_SNAPSHOT, (1 bsl 8)).
 -define(IRQ_DROP_CACHES, (1 bsl 11)).
+-define(SNAPSHOT_TIMEOUT, 60000).
+-define(SNAPSHOT_RETRY, 100).
 -define(ENODEV, -19).
 -define(PAGE, 4096).
 
@@ -102,14 +104,38 @@ Save the machine to `File` (`unkernel_beam:snapshot/3`). The kernel parks
 every task, and the host copies the guest's memory at that point.
 """.
 snapshot(Vm, File, Opts) ->
+    Deadline = case maps:get(timeout, Opts, ?SNAPSHOT_TIMEOUT) of
+                   infinity -> infinity;
+                   Ms -> erlang:monotonic_time(millisecond) + Ms
+               end,
+    snapshot_until(Vm, File, Opts, Deadline).
+
+%% A refusal that says to try again, packets on their way to the guest or a
+%% task that did not park in time, is tried again until the time runs out.
+snapshot_until(Vm, File, Opts, Deadline) ->
     Ref = monitor(process, Vm),
-    R = gen_server:call(Vm, {snapshot, File, Opts}, infinity),
-    %% With `stop', the answer comes once the machine is gone.
+    R = gen_server:call(Vm, {snapshot, File, Opts#{timeout => left(Deadline)}}, infinity),
     case {R, maps:get(stop, Opts, false)} of
-        {ok, true} -> receive {'DOWN', Ref, process, _, _} -> ok end;
-        _ -> demonitor(Ref, [flush])
-    end,
-    R.
+        %% With `stop', the answer comes once the machine is gone.
+        {ok, true} ->
+            receive {'DOWN', Ref, process, _, _} -> ok end,
+            R;
+        {{error, {Why, _}}, _} when Why =:= busy; Why =:= not_parked ->
+            demonitor(Ref, [flush]),
+            case left(Deadline) of
+                T when T =:= infinity; T > ?SNAPSHOT_RETRY ->
+                    timer:sleep(?SNAPSHOT_RETRY),
+                    snapshot_until(Vm, File, Opts, Deadline);
+                _ ->
+                    R
+            end;
+        _ ->
+            demonitor(Ref, [flush]),
+            R
+    end.
+
+left(infinity) -> infinity;
+left(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 
 %% The calls below are made from task processes, inside host functions.
@@ -388,7 +414,7 @@ handle_call({snapshot, File, Opts}, From, St) ->
                                          false -> 0
                                      end,
             Ref = make_ref(),
-            Timer = case maps:get(timeout, Opts, 60000) of
+            Timer = case maps:get(timeout, Opts, ?SNAPSHOT_TIMEOUT) of
                         infinity -> undefined;
                         Ms -> erlang:send_after(Ms, self(), {snapshot_timeout, Ref})
                     end,

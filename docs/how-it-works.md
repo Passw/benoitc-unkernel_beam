@@ -129,7 +129,9 @@ memory but for the pages the kernel lists as free, and `uk_snapshot`
 writes it with the few values the host held: the guest's clock, unread
 console input, what the vsock driver said at its start, the machine's
 options, each disk's identity and the shares. With `stop` the call never
-returns, and the machine stops once the file is written.
+returns, and the machine stops once the file is written. A refusal that
+says to try again, packets in flight or a task that did not park, is
+tried again by `uk_vm:snapshot/3` until its timeout.
 
 A restore checks the kernel build and the disks, instantiates the kernel
 as for a boot, writes the pages over the fresh memory, clears the free
