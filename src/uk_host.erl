@@ -81,6 +81,17 @@ host(<<"unkernel">>, <<"wasm_driver_vsock_send">>, _, _) ->
         uk_vsock:from_guest(maps:get(vsock, context()), <<Hdr/binary, Data/binary>>),
         {ok, [0]}
     end;
+host(<<"unkernel">>, <<"wasm_driver_vsock_keep">>, _, _) ->
+    %% After a restore the kernel resets every vsock connection the host does
+    %% not keep: it keeps the shares' 9p sessions, which `uk_9p:restore/2'
+    %% serves again.
+    fun(_Ctx, [GuestPort, HostPort]) ->
+        Keep = maps:get(vsock_keep, context(), []),
+        {ok, [case lists:member({u32(HostPort), u32(GuestPort)}, Keep) of
+                  true -> 1;
+                  false -> 0
+              end]}
+    end;
 host(<<"unkernel">>, <<"wasm_driver_vsock_rx_len">>, _, _) ->
     fun(_Ctx, []) -> {ok, [uk_vm:vsock_rx_len()]} end;
 host(<<"unkernel">>, <<"wasm_driver_vsock_recv">>, _, _) ->

@@ -74,3 +74,6 @@ Only what is under the directory you shared.
 - `mount` and `unmount` run `kwbox 9p` and `umount` as root through the
   guest's terminal server, so they wait for it after a boot, as `exec`
   does. Pass `timeout` to wait less.
+- A snapshot keeps the mount: the restored machine has it, served again
+  from the same host directory, and a guest program's open files on it
+  stay open ([Save and restore a machine](snapshots.md)).

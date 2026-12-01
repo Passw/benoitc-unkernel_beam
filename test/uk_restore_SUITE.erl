@@ -1,8 +1,8 @@
 -module(uk_restore_SUITE).
 -moduledoc """
-Snapshots of the whole machine: boot the base system once, save it twice,
-once going on and once stopping, then restore each save and check what
-the restored machines have.
+Snapshots of the whole machine: boot the base system once, with a host
+directory mounted, save it twice, once going on and once stopping, then
+restore each save and check what the restored machines have.
 
 It boots the kernel, so it runs only when `UNKERNEL_BOOT=1` is set and
 `priv/unkernel.wasm` is there (`make fetch`); it skips otherwise. CI sets
@@ -37,15 +37,20 @@ end_per_suite(_Config) ->
 
 %%% --------------------------------------------------------------- cases ---
 
-%% A share cannot go into a snapshot. Without one, the machine is saved and
-%% goes on; a second save, with `stop', ends it.
+%% The machine is saved with a share mounted and a guest program holding
+%% one of its files open, and goes on; a second save, with `stop', ends it.
 snapshot_lets_the_machine_go_on(Config) ->
     Vm = boot(Config, #{}, "console-boot.log"),
-    Share = filename:join(?config(priv_dir, Config), "share"),
+    Share = share(Config),
     ok = filelib:ensure_path(Share),
+    ok = file:write_file(filename:join(Share, "hello.txt"), <<"from the host\n">>),
+    ok = file:write_file(filename:join(Share, "held.txt"), <<"held open\n">>),
     ok = unkernel_beam:mount(Vm, "/mnt/host", Share),
-    {error, {mounted, [<<"/mnt/host">>]}} = unkernel_beam:snapshot(Vm, file(Config, "no.snap")),
-    ok = unkernel_beam:unmount(Vm, "/mnt/host"),
+    %% It reads the file it opened once /tmp/go appears, after a restore.
+    {ok, #{exit_code := 0}} =
+        sh(Vm, "setsid sh -c 'exec 3</mnt/host/held.txt; "
+               "while [ ! -e /tmp/go ]; do sleep 0.1; done; cat <&3 > /tmp/held.out' "
+               "</dev/null >/dev/null 2>&1 &"),
     {ok, #{exit_code := 0}} = sh(Vm, "echo kept > /tmp/before"),
     {ok, #{stdout := Uptime}} = unkernel_beam:exec(Vm, "cat", ["/proc/uptime"]),
     ok = file:write_file(file(Config, "uptime"), Uptime),
@@ -56,7 +61,8 @@ snapshot_lets_the_machine_go_on(Config) ->
     ct:pal("snapshots: ~b and ~b KiB",
            [filelib:file_size(file(Config, F)) div 1024 || F <- ["going-on.snap", "stopped.snap"]]).
 
-%% What the machine held then, and nothing it did after; its clock goes on.
+%% What the machine held then, and nothing it did after; its clock goes on,
+%% and its share is still there, the file held open across it included.
 restore_takes_up_where_it_was_saved(Config) ->
     Vm = restore(Config, "going-on.snap"),
     try
@@ -64,7 +70,15 @@ restore_takes_up_where_it_was_saved(Config) ->
         {ok, #{exit_code := 1}} = sh(Vm, "test -e /tmp/after"),
         {ok, #{stdout := Uptime}} = unkernel_beam:exec(Vm, "cat", ["/proc/uptime"]),
         {ok, Saved} = file:read_file(file(Config, "uptime")),
-        true = seconds(Uptime) >= seconds(Saved)
+        true = seconds(Uptime) >= seconds(Saved),
+        {ok, #{stdout := <<"from the host\n">>}} =
+            unkernel_beam:exec(Vm, "cat", ["/mnt/host/hello.txt"]),
+        {ok, #{exit_code := 0}} = sh(Vm, "echo back > /mnt/host/back.txt"),
+        {ok, <<"back\n">>} = file:read_file(filename:join(share(Config), "back.txt")),
+        {ok, #{exit_code := 0}} = sh(Vm, "touch /tmp/go"),
+        {ok, #{stdout := <<"held open\n">>}} =
+            sh(Vm, "i=0; while [ ! -s /tmp/held.out ] && [ $i -lt 100 ]; do "
+                   "sleep 0.1; i=$((i+1)); done; cat /tmp/held.out")
     after
         unkernel_beam:stop(Vm)
     end.
@@ -98,7 +112,17 @@ restore_refuses_an_option_that_differs(Config) ->
     {error, {restore, File, {differs, [memory_mib]}}} =
         unkernel_beam:boot(#{restore => File, memory_mib => 256}),
     {error, {restore, _, not_a_snapshot}} =
-        unkernel_beam:boot(#{restore => file(Config, "uptime")}).
+        unkernel_beam:boot(#{restore => file(Config, "uptime")}),
+    %% The shared directory has to be there to be served again.
+    Share = share(Config),
+    ok = file:rename(Share, Share ++ ".away"),
+    Missing = iolist_to_binary(filename:absname(Share)),
+    try
+        {error, {restore, File, {share_missing, Missing}}} =
+            unkernel_beam:boot(#{restore => File})
+    after
+        ok = file:rename(Share ++ ".away", Share)
+    end.
 
 %%% ------------------------------------------------------------- helpers ---
 
@@ -128,6 +152,8 @@ start(Config, Opts, LogName) ->
     Vm.
 
 sh(Vm, Cmd) -> unkernel_beam:exec(Vm, "sh", ["-c", Cmd]).
+
+share(Config) -> filename:join(?config(priv_dir, Config), "share").
 
 file(Config, Name) -> filename:join(?config(priv_dir, Config), Name).
 

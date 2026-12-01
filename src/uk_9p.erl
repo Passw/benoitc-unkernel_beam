@@ -14,6 +14,12 @@ host directory.
 One process serves each mounted export; this one only listens and keeps
 the exports.
 
+A snapshot of the machine keeps the mounts (`snapshot/1`, `restore/2`):
+each session's export, message size and fids, and the vsock connection
+it runs on, which the restored guest keeps too. A file a fid had open is
+opened again by its path; when it is gone, or another file now has the
+name, the fid answers `ESTALE`.
+
 ## What the guest can reach
 
 Only what is under the shared directory. Paths are walked one name at a
@@ -28,10 +34,11 @@ every request that would change something answers `EROFS`.
 -behaviour(gen_server).
 
 -export([start_link/1, add/4, remove/2, export_at/2, exports/1]).
+-export([snapshot/1, restore/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 %% The session, in a process of its own.
--export([serve/3]).
+-export([serve/3, serve_restored/4]).
 
 -include_lib("kernel/include/file.hrl").
 
@@ -86,6 +93,7 @@ every request that would change something answers `EROFS`.
 
 -define(O_ACCMODE, 3).
 -define(O_WRONLY, 1).
+-define(O_CREAT, 8#100).
 -define(O_EXCL, 8#200).
 -define(O_TRUNC, 8#1000).
 -define(O_APPEND, 8#2000).
@@ -119,6 +127,24 @@ export_at(Server, Path) -> gen_server:call(Server, {export_at, Path}).
 
 -doc "The guest paths of every export, sorted.".
 exports(Server) -> gen_server:call(Server, exports).
+
+-doc """
+The exports and each session's state, at a snapshot point. Every guest
+task is parked there and a 9p request holds its task until answered, so
+the sessions are quiet; one that is not, still reading a request or
+sending a reply, answers `{error, busy}`.
+""".
+-spec snapshot(pid()) -> {ok, map()} | {error, busy}.
+snapshot(Server) -> gen_server:call(Server, snapshot, infinity).
+
+-doc """
+Serve what `snapshot/1` saved, before the restored kernel runs: the
+exports under their names, and each session on the connection it had.
+Answers the connections the guest keeps, `{HostPort, GuestPort}`, or
+`{error, {share_missing, Dir}}` when a shared directory is no longer one.
+""".
+-spec restore(pid(), map()) -> {ok, [{non_neg_integer(), non_neg_integer()}]} | {error, term()}.
+restore(Server, Saved) -> gen_server:call(Server, {restore, Saved}, infinity).
 
 %%% ------------------------------------------------------------- callbacks ---
 
@@ -161,6 +187,32 @@ handle_call({export_at, Path}, _From, #st{exports = Es} = St) ->
     end;
 handle_call(exports, _From, #st{exports = Es} = St) ->
     {reply, lists:sort([P || #export{path = P} <- maps:values(Es)]), St};
+handle_call(snapshot, _From, #st{exports = Es, next = N} = St) ->
+    Exports = lists:keysort(1, [{Nm, E} || Nm := E <- Es]),
+    Sessions = [session_snapshot(Pid) || {_, #export{conn = Pid}} <- Exports, is_pid(Pid)],
+    case [busy || {error, _} <- Sessions] of
+        [] ->
+            {reply, {ok, #{next => N,
+                           exports => [#{name => Nm, root => R, read_only => RO, path => P}
+                                       || {_, #export{name = Nm, root = R, read_only = RO,
+                                                      path = P}} <- Exports],
+                           sessions => [S || {ok, S} <- Sessions]}}, St};
+        _ ->
+            {reply, {error, busy}, St}
+    end;
+handle_call({restore, #{next := N, exports := Xs, sessions := Ss}}, _From,
+            #st{vsock = V} = St) ->
+    case [R || #{root := R} <- Xs, not filelib:is_dir(R)] of
+        [Missing | _] ->
+            {reply, {error, {share_missing, Missing}}, St};
+        [] ->
+            Es0 = maps:from_list([{Nm, #export{name = Nm, root = R, read_only = RO, path = P}}
+                                  || #{name := Nm, root := R, read_only := RO, path := P} <- Xs]),
+            case restore_sessions(Ss, V, Es0, []) of
+                {ok, Es, Keep} -> {reply, {ok, Keep}, St#st{exports = Es, next = N}};
+                {error, _} = E -> {reply, E, St}
+            end
+    end;
 handle_call({attach, Name, Pid}, _From, #st{exports = Es} = St) ->
     case maps:find(Name, Es) of
         {ok, #export{conn = undefined} = E} ->
@@ -188,11 +240,45 @@ handle_info({'EXIT', Pid, _}, #st{exports = Es} = St) ->
 handle_info(_, St) ->
     {noreply, St}.
 
+%% Ask a session for its state, which it gives only when it has nothing in
+%% hand; one that does not answer in time is busy too.
+session_snapshot(Pid) ->
+    Ref = monitor(process, Pid),
+    Pid ! {snapshot, self(), Ref},
+    receive
+        {Ref, R} -> demonitor(Ref, [flush]), R;
+        {'DOWN', Ref, process, Pid, _} -> {error, busy}
+    after 5000 ->
+        demonitor(Ref, [flush]),
+        {error, busy}
+    end.
+
+%% Each session takes its connection over and opens its files again in a
+%% process of its own: a raw file belongs to the process that opened it.
+restore_sessions([], _V, Es, Keep) ->
+    {ok, Es, lists:reverse(Keep)};
+restore_sessions([#{name := Nm} = S | Rest], V, Es, Keep) ->
+    case maps:find(Nm, Es) of
+        {ok, E} ->
+            Pid = proc_lib:spawn_link(?MODULE, serve_restored, [self(), V, E, S]),
+            receive
+                {Pid, restored, {ok, Key}} ->
+                    restore_sessions(Rest, V, Es#{Nm := E#export{conn = Pid}}, [Key | Keep]);
+                {Pid, restored, {error, _} = Err} ->
+                    Err
+            end;
+        error ->
+            {error, {unknown_export, Nm}}
+    end.
+
 %%% ------------------------------------------------------------- session ---
 
 -record(s, {server, conn, msize, export, fids = #{}, buf = <<>>}).
 
--record(fid, {path = [], type = dir, fd, dir}).
+%% `flags' and `ino': how a file fid was opened, and which file it was, so
+%% that a restore can open it again and tell whether it is still the same.
+%% A fid whose file could not be opened again is `stale'.
+-record(fid, {path = [], type = dir, fd, dir, flags, ino, stale = false}).
 
 -doc false.
 serve(Server, Conn, MSize) ->
@@ -207,8 +293,63 @@ loop(#s{conn = Conn, buf = Buf} = S) ->
         {vsock_closed, Conn} ->
             close_all(S),
             _ = uk_vsock:close(Conn),
-            ok
+            ok;
+        {snapshot, From, Ref} ->
+            From ! {Ref, session_state(S)},
+            loop(S)
     end.
+
+%% A session a snapshot restored: its connection, adopted from the saved
+%% state, and its fids, the open files opened again.
+-doc false.
+serve_restored(Server, Vsock, Export, #{msize := M, conn := CS, fids := Fids}) ->
+    case uk_vsock:adopt(Vsock, CS, self()) of
+        {ok, Conn} ->
+            S0 = #s{server = Server, conn = Conn, msize = M, export = Export},
+            S = lists:foldl(fun reopen/2, S0, Fids),
+            Server ! {self(), restored, {ok, {maps:get(local_port, CS), maps:get(peer_port, CS)}}},
+            loop(S);
+        {error, _} = E ->
+            Server ! {self(), restored, E}
+    end.
+
+session_state(#s{buf = <<>>, export = #export{name = Name}, msize = M, fids = Fs,
+                 conn = Conn}) ->
+    case {process_info(self(), message_queue_len), uk_vsock:snapshot_state(Conn)} of
+        {{message_queue_len, 0}, {ok, CS}} ->
+            {ok, #{name => Name, msize => M, conn => CS,
+                   fids => [saved_fid(N, F) || {N, F} <- lists:keysort(1, maps:to_list(Fs))]}};
+        _ ->
+            {error, busy}
+    end;
+session_state(_) ->
+    {error, busy}.
+
+saved_fid(N, #fid{path = P, type = T, stale = true}) -> {N, P, T, stale, none};
+saved_fid(N, #fid{path = P, type = T, fd = undefined}) -> {N, P, T, none, none};
+saved_fid(N, #fid{path = P, type = T, flags = Fl, ino = I}) -> {N, P, T, Fl, I}.
+
+%% Opened as it was, but for creating or emptying it again; another file
+%% under the name, or none, leaves the fid stale.
+reopen({N, Path, Type, Open, Ino}, S) ->
+    F0 = #fid{path = Path, type = Type},
+    F = case Open of
+            none ->
+                F0;
+            stale ->
+                F0#fid{stale = true};
+            Flags ->
+                try
+                    I = info(S, Path),
+                    (I#file_info.type =:= regular andalso inode(Path, I) =:= Ino)
+                        orelse throw(stale),
+                    Fd = open_file(S, Path, Flags band bnot (?O_TRUNC bor ?O_EXCL bor ?O_CREAT)),
+                    F0#fid{fd = Fd, flags = Flags, ino = Ino}
+                catch
+                    throw:_ -> F0#fid{stale = true}
+                end
+        end,
+    put_fid(N, F, S).
 
 frames(#s{buf = <<Size:32/little, _/binary>>, conn = Conn})
   when Size < ?HDR; Size > ?MSIZE ->
@@ -309,11 +450,13 @@ op(?Twalk, <<Fid:32/little, NewFid:32/little, N:16/little, Names/binary>>, S) ->
          end,
     {{ok, [<<(length(Qids)):16/little>> | Qids]}, S1};
 op(Type, <<Fid:32/little>>, S) when Type =:= ?Tclunk; Type =:= ?Tremove ->
-    F = fid(Fid, S),
+    F = any_fid(Fid, S),
     S1 = drop_fid(Fid, S),
     case Type of
         ?Tclunk ->
             {{ok, <<>>}, S1};
+        ?Tremove when F#fid.stale ->
+            {{error, errno(estale)}, S1};
         ?Tremove when F#fid.path =:= [] ->
             {{error, errno(ebusy)}, S1};
         ?Tremove ->
@@ -334,7 +477,8 @@ op(?Tlopen, <<Fid:32/little, Flags:32/little>>, S) ->
     case Info#file_info.type of
         regular ->
             Fd = open_file(S, F#fid.path, Flags),
-            S1 = put_fid(Fid, F#fid{type = file, fd = Fd, dir = undefined}, close_fd(F, S)),
+            S1 = put_fid(Fid, F#fid{type = file, fd = Fd, dir = undefined, flags = Flags,
+                                    ino = inode(F#fid.path, Info)}, close_fd(F, S)),
             {{ok, [qid(S1, F#fid.path), <<0:32>>]}, S1};
         directory ->
             S1 = put_fid(Fid, F#fid{type = dir, dir = undefined}, S),
@@ -357,8 +501,10 @@ op(?Tlcreate, <<Fid:32/little, Rest/binary>>, S) ->
              {error, Why} ->
                  throw({errno, errno(Why)})
          end,
-    S1 = put_fid(Fid, F#fid{path = Path, type = file, fd = Fd}, close_fd(F, S)),
-    {{ok, [qid(S1, Path), <<0:32>>]}, S1};
+    I = info(S, Path),
+    S1 = put_fid(Fid, F#fid{path = Path, type = file, fd = Fd, flags = Flags,
+                            ino = inode(Path, I)}, close_fd(F, S)),
+    {{ok, [qid(S1, Path, I), <<0:32>>]}, S1};
 op(?Tmkdir, <<Fid:32/little, Rest/binary>>, S) ->
     F = dir_fid(Fid, S),
     {Name, <<Mode:32/little, _Gid:32/little>>} = take_name(Rest),
@@ -674,7 +820,15 @@ check_name(Name) ->
 
 %%% ------------------------------------------------------------- helpers ---
 
-fid(N, #s{fids = Fs}) ->
+%% A fid that a restore could not open again answers `ESTALE' to everything
+%% but a clunk or a remove, which drop it.
+fid(N, S) ->
+    case any_fid(N, S) of
+        #fid{stale = true} -> throw({errno, errno(estale)});
+        F -> F
+    end.
+
+any_fid(N, #s{fids = Fs}) ->
     case maps:find(N, Fs) of
         {ok, F} -> F;
         error -> throw({errno, errno(ebadf)})

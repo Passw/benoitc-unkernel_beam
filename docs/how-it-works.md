@@ -122,20 +122,26 @@ again on a fresh stack, which here is a new process at `ret_from_fork`.
 
 A snapshot is a cycle that ends in `wasm_snapshot_point`. There, with every
 task parked and nothing running, `uk_vm` refuses if packets wait for the
-guest and seals the disks (`uk_block:seal/1`). The task in the call copies
-the memory but for the pages the kernel lists as free, and `uk_snapshot`
+guest, saves the shares' 9p sessions (`uk_9p:snapshot/1`: each export,
+its fids and the vsock connection's counters, `uk_vsock:snapshot_state/1`)
+and seals the disks (`uk_block:seal/1`). The task in the call copies the
+memory but for the pages the kernel lists as free, and `uk_snapshot`
 writes it with the few values the host held: the guest's clock, unread
 console input, what the vsock driver said at its start, the machine's
-options and each disk's identity. With `stop` the call never returns, and
-the machine stops once the file is written.
+options, each disk's identity and the shares. With `stop` the call never
+returns, and the machine stops once the file is written.
 
 A restore checks the kernel build and the disks, instantiates the kernel
 as for a boot, writes the pages over the fresh memory, clears the free
 pages the kernel image's data segments filled, offsets the monotonic clock
 so the guest's goes on, and starts the first task at `kw_resume` instead
-of `_start`. The kernel resumes every parked task on a fresh stack, steps
-its wall clock, reseeds its random numbers and resets its vsock
-connections. Upstream's `.agents/kernel/parking.md` is the kernel's side.
+of `_start`. Before that, `uk_9p:restore/2` serves the shares again: each
+session takes its connection over (`uk_vsock:adopt/3`) and opens its open
+files again by path, and `wasm_driver_vsock_keep` tells the kernel to keep
+those connections. The kernel resumes every parked task on a fresh stack,
+steps its wall clock, reseeds its random numbers and resets every other
+vsock connection. Upstream's `.agents/kernel/parking.md` is the kernel's
+side.
 
 ## The initrd and command line
 
@@ -152,7 +158,7 @@ sections, as the SDK reads them.
 | `uk_console` | the console: stdio, a TCP port, a log, or none; its subscribers | `uk_boot_SUITE` |
 | `uk_vsock` | the host's end of vsock: connections and listeners | `uk_vsock_SUITE` |
 | `uk_tty` | the kwtty client: sessions, `exec`, `connect` | `uk_vsock_SUITE` |
-| `uk_9p` | the 9p server for shared directories | `uk_9p_SUITE` |
+| `uk_9p` | the 9p server for shared directories, and its sessions in snapshots | `uk_9p_SUITE`, `uk_restore_SUITE` |
 | `uk_block` | the disks' files, their write generations, and the data disk made from the kernel's template | `uk_block_SUITE`, `uk_distro_SUITE` |
 | `uk_snapshot` | the snapshot file: writing it, reading and checking it | `uk_snapshot_SUITE`, `uk_restore_SUITE` |
 | `uk_net` | the network: ARP, DHCP, DNS, ICMP, UDP flows, the TCP connections | `uk_net_SUITE`, `uk_boot_SUITE` |
