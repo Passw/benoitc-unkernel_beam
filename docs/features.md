@@ -4,31 +4,20 @@ This page lists work that is known and not done yet, and where each piece
 would start. Read it before you pick one up, and remove an entry once its
 work is merged.
 
-## Test a machine prepared once on CI
+## A faster snapshot writer
 
-[Save and restore a machine](snapshots.md) shows how to prepare Alpine
-once (`apk add jq`, then a snapshot) and start it from the file. It was
-run by hand, not on CI: it needs the internet and minutes of `apk` work on
-the emulated machine. Of four runs, one failed after the snapshot was
-written, and its output was not kept; the three after it passed. A CI case
-would go in `test/uk_distro_SUITE.erl`, behind a timeout long enough for
-`apk` on a hosted runner, and keep the console of a failed run.
+`uk_snapshot` compresses the file. Written uncompressed
+(`erlang:term_to_iovec/1`), a save takes 2 to 3 ms instead of 61 to 87 ms
+and a `stop => true` snapshot returns in about half the time, for a file
+5.6 to 5.9 times larger (19 MB instead of 3.4 MB for the base system);
+restores do not change. Measured on macOS, where the sync does not reach
+the disk: measure on Linux, where it does, before offering it as an
+option of `snapshot/3`, compressed staying the default.
 
-## Keep shared directories across a restore
+## Restores that take one time or another
 
-A snapshot is refused while a host directory is mounted,
-`{error, {mounted, Paths}}`: a restored kernel resets its vsock
-connections, and a 9p mount rides on one. Upstream keeps them. Its host
-answers `wasm_driver_vsock_keep(guest_port, host_port)` for each 9p
-session, and the snapshot carries what the session held. Here that import
-answers 0, keep nothing (`absent/1` in `uk_host`), and `uk_9p` would need
-to save and restore its sessions.
-
-## Restore without copying the memory
-
-A restore writes every saved page into a fresh memory (`restore_memory/2`
-in `uk_vm`). erlang_wasm can lay a memory over an image without copying
-it, and copy a page only on its first write: `wasm:restore/3` does so
-through `wasm_memory`. A restore would then cost the pages the
-machine writes, not all the pages in the file. It needs the kernel's
-imported memory to be created over an image.
+A restore takes about 1.3 s or about 1.8 s, whatever the file, in runs a
+fresh VM each (base system, M5 Pro, idle). Reading the file and writing
+its pages take under 50 ms together, so the difference is elsewhere in
+`start/1` of `uk_vm`: time the compile, the unit preload and the
+instantiation to find it.

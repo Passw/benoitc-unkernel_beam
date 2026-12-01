@@ -145,6 +145,12 @@ steps its wall clock, reseeds its random numbers and resets every other
 vsock connection. Upstream's `.agents/kernel/parking.md` is the kernel's
 side.
 
+Writing the pages takes 20 to 30 ms of a restore (base system and Alpine,
+on an M4 Pro), against 1.3 to 2 s for the whole of it. erlang_wasm can lay
+a memory over an image instead and copy a page on its first write, which
+would save those milliseconds and add a check to the guest's memory
+accesses after it: not worth it here.
+
 ## The initrd and command line
 
 They come from the module's `unkernel.initrd` and `unkernel.cmdline` custom
